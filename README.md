@@ -29,6 +29,14 @@
 
 ---
 
+## 界面预览
+
+<div align="center">
+  <img src="./assets/sidebar-preview.png" alt="Codex 监工侧边栏界面预览" width="760" />
+</div>
+
+---
+
 ## 顺手附带的免费赠品（彩蛋功能）
 
 本来只想做个“Gemini 帮 Codex 写提示词”的顺手小工具，结果写着写着顺手把这些协作能力也塞进去了，当作买一送多的赠品：
@@ -113,7 +121,8 @@ npm run build:ui
 ├── package-lock.json             # 锁定 npm 依赖版本
 ├── assets/
 │   ├── logo.svg                  # 插件图标
-│   └── mascot.png                # README 吉祥物
+│   ├── mascot.png                # README 吉祥物
+│   └── sidebar-preview.png       # 侧边栏界面预览图
 ├── src/
 │   ├── server.mjs                # MCP Proxy（对接官方 codex app-server、异步信号、worktree、会话隔离）
 │   ├── board-store.mjs           # 多进程并发安全的会话级黑板存储
