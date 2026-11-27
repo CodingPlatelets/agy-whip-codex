@@ -1,0 +1,1170 @@
+import { App } from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
+
+interface Settings {
+  model: string;
+  reasoningEffort: string;
+  sandbox: string;
+  approvalPolicy: string;
+  maxWaitSeconds: number;
+}
+
+interface ModelPreset {
+  id: string;
+  displayName: string;
+  efforts: string[];
+}
+
+interface JobEvent {
+  ts: string;
+  type: string;
+  text: string;
+}
+
+interface JobPrompt {
+  whipCount: number;
+  text: string;
+  ts: string;
+}
+
+interface ChangedFile {
+  status: string;
+  path: string;
+  fileUri?: string;
+}
+
+type JobStatus = "running" | "completed" | "failed" | "aborted";
+
+interface JobSummary {
+  jobId: string;
+  sessionId?: string;
+  agentName: string;
+  worktreePath?: string;
+  threadId?: string;
+  title: string;
+  cwd?: string;
+  status: JobStatus;
+  whipCount: number;
+  model: string;
+  reasoningEffort: string;
+  sandbox: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  error?: string;
+  eventCount: number;
+  lastEventText?: string;
+}
+
+interface JobDetail extends JobSummary {
+  events: JobEvent[];
+  prompts: JobPrompt[];
+  lastResponse?: string;
+  diffStat?: string;
+  diffText?: string;
+  changedFiles?: ChangedFile[];
+  isLiveWorktreeDiff?: boolean;
+}
+
+type BoardMessageType = "note" | "contract" | "question" | "blocker" | "handoff" | "review";
+
+interface BoardData {
+  sessionId: string;
+  seq: number;
+  pins: Array<{ key: string; title: string; content: string; updatedBy: string }>;
+  messages: Array<{ id: string; from: string; to: string; type: BoardMessageType; body: string; ts: string }>;
+}
+
+interface SessionSummary {
+  sessionId: string;
+  label: string;
+  jobCount: number;
+  pinCount: number;
+  messageCount: number;
+}
+
+interface Snapshot {
+  engine: {
+    state: "idle" | "starting" | "ready" | "error";
+    pid?: number;
+    userAgent?: string;
+    runningJobs: number;
+    lastError?: string;
+  };
+  activeSessionId?: string;
+  scope?: "session" | "all";
+  counts?: {
+    session: number;
+    all: number;
+  };
+  models?: ModelPreset[];
+  settings: Settings;
+  jobs: JobSummary[];
+  sessions: SessionSummary[];
+  selectedJob?: JobDetail | null;
+  board: BoardData | null;
+  boardAgentNames: string[];
+}
+
+const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const ALL_EFFORTS = ["none", "persistent", "minimal", ...DEFAULT_EFFORTS];
+const ALLOWED_STATUS_CLASS = new Set<JobStatus>(["running", "completed", "failed", "aborted"]);
+const BOARD_TYPES = new Set<BoardMessageType>(["note", "contract", "question", "blocker", "handoff", "review"]);
+const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。";
+const UNBOUND_BOARD_NOTICE = "可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。";
+
+const app = new App({ name: "codex-overseer-monitor", version: "1.4.2" }, {});
+
+let currentSnapshot: Snapshot | null = null;
+let boundSessionId: string | null = null;
+let requestedSessionId: string | null = null;
+let sessionDirectory: SessionSummary[] = [];
+let renderedSessionOptions = "";
+let viewScope: "session" | "all" = "session";
+let selectedJobId: string | null = null;
+let renderedJobId: string | null = null;
+type DetailTab = "events" | "response" | "diff" | "prompts";
+let activeTab: DetailTab = "events";
+let renderedPrompts: JobPrompt[] | null = null;
+let promptScrollTop = 0;
+let settingsCollapsed = false;
+let settingsRevision = 0;
+let savedRevision = 0;
+let viewSeq = 0;
+let fetchingSeq = 0;
+let scopePending = true;
+let pendingMutations = 0;
+let clearingHistory = false;
+let pollTimer: number | null = null;
+let canSendMessage = false;
+let initialized = false;
+let activeView: "jobs" | "board" = "jobs";
+let boardMutation: symbol | null = null;
+const whipDraftByJob = new Map<string, string>();
+const buttonMarkup = new WeakMap<HTMLElement, string>();
+
+let modelPresets: ModelPreset[] = [
+  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: DEFAULT_EFFORTS },
+  { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: DEFAULT_EFFORTS },
+  { id: "gpt-6.1-sol", displayName: "GPT-6.1-Sol", efforts: DEFAULT_EFFORTS },
+  { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: DEFAULT_EFFORTS },
+];
+
+const el = {
+  engineDot: document.getElementById("engine-dot")!,
+  engineText: document.getElementById("engine-text")!,
+  engineError: document.getElementById("engine-error")!,
+  btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
+  btnEngine: document.getElementById("btn-engine") as HTMLButtonElement,
+  viewJobs: document.getElementById("view-jobs") as HTMLButtonElement,
+  viewBoard: document.getElementById("view-board") as HTMLButtonElement,
+  sessionSelect: document.getElementById("session-select") as HTMLSelectElement,
+  jobsView: document.getElementById("jobs-view")!,
+  boardView: document.getElementById("board-view")!,
+  boardUnbound: document.getElementById("board-unbound")!,
+  boardBound: document.getElementById("board-bound")!,
+  boardPins: document.getElementById("board-pins")!,
+  boardPinsHeading: document.getElementById("board-pins-heading")!,
+  boardMessages: document.getElementById("board-messages")!,
+  boardComposer: document.getElementById("board-composer") as HTMLFormElement,
+  boardBody: document.getElementById("board-body") as HTMLTextAreaElement,
+  boardTarget: document.getElementById("board-target") as HTMLSelectElement,
+  boardType: document.getElementById("board-type") as HTMLSelectElement,
+  boardClear: document.getElementById("btn-board-clear") as HTMLButtonElement,
+  boardConfirmRow: document.getElementById("board-confirm")!,
+  boardCancel: document.getElementById("btn-board-cancel") as HTMLButtonElement,
+  boardConfirm: document.getElementById("btn-board-confirm") as HTMLButtonElement,
+  boardToast: document.getElementById("board-toast")!,
+  settingsToggle: document.getElementById("settings-toggle") as HTMLButtonElement,
+  settingsSummary: document.getElementById("settings-summary")!,
+  settingsBody: document.getElementById("settings-body")!,
+  inputModel: document.getElementById("input-model") as HTMLInputElement,
+  modelChips: document.getElementById("model-chips")!,
+  effortSeg: document.getElementById("effort-seg")!,
+  sandboxSeg: document.getElementById("sandbox-seg")!,
+  btnSaveSettings: document.getElementById("btn-save-settings") as HTMLButtonElement,
+  saveToast: document.getElementById("save-toast")!,
+  scopePills: document.getElementById("scope-pills")!,
+  btnClearHistory: document.getElementById("btn-clear-history") as HTMLButtonElement,
+  jobsList: document.getElementById("jobs-list")!,
+  detailCard: document.getElementById("detail-card")!,
+  detailTitle: document.getElementById("detail-title")!,
+  detailMeta: document.getElementById("detail-meta")!,
+  detailThread: document.getElementById("detail-thread")!,
+  btnRefreshDiff: document.getElementById("btn-refresh-diff") as HTMLButtonElement,
+  tabEvents: document.getElementById("tab-events")!,
+  tabResponse: document.getElementById("tab-response")!,
+  tabPrompts: document.getElementById("tab-prompts")!,
+  tabDiff: document.getElementById("tab-diff")!,
+  diffFiles: document.getElementById("diff-files")!,
+  diffContent: document.getElementById("diff-content")!,
+  btnAbortJob: document.getElementById("btn-abort-job") as HTMLButtonElement,
+  btnDeleteJob: document.getElementById("btn-delete-job") as HTMLButtonElement,
+  whipBox: document.getElementById("whip-box")!,
+  whipNote: document.getElementById("whip-note") as HTMLTextAreaElement,
+  whipToast: document.getElementById("whip-toast")!,
+  btnSendWhip: document.getElementById("btn-send-whip") as HTMLButtonElement,
+};
+
+let draftSettings: Settings = {
+  model: "gpt-6.2-sol",
+  reasoningEffort: "high",
+  sandbox: "workspace-write",
+  approvalPolicy: "never",
+  maxWaitSeconds: 25,
+};
+
+function isSettingsDirty(): boolean {
+  return settingsRevision !== savedRevision;
+}
+
+function fmtDuration(startIso: string, endIso?: string): string {
+  const s = Date.parse(startIso);
+  const e = endIso ? Date.parse(endIso) : Date.now();
+  if (Number.isNaN(s) || Number.isNaN(e)) return "";
+  const sec = Math.max(0, Math.round((e - s) / 1000));
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m${sec % 60}s`;
+}
+
+function fmtTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toTimeString().slice(0, 8);
+}
+
+function safeStatus(status: string): JobStatus {
+  return ALLOWED_STATUS_CLASS.has(status as JobStatus) ? (status as JobStatus) : "failed";
+}
+
+function statusLabel(status: JobStatus): string {
+  switch (status) {
+    case "running":
+      return "施工中";
+    case "completed":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "aborted":
+      return "已中止";
+  }
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function showToast(node: HTMLElement, msg: string, isErr = false) {
+  node.textContent = msg;
+  node.classList.toggle("err", isErr);
+  if (msg) {
+    window.setTimeout(() => {
+      if (node.textContent === msg) node.textContent = "";
+    }, 3200);
+  }
+}
+
+function setDraftModel(model: string) {
+  draftSettings.model = model;
+  const supported = modelPresets.find((m) => m.id === model)?.efforts;
+  if (supported?.length && !supported.includes(draftSettings.reasoningEffort)) {
+    draftSettings.reasoningEffort = supported.includes("high") ? "high" : supported[0];
+  }
+}
+
+function setButtonList(node: HTMLElement, html: string, key: string): boolean {
+  if (buttonMarkup.get(node) === html) return false;
+  const focused = document.activeElement;
+  const focusKey = focused && node.contains(focused) ? focused.getAttribute(key) : null;
+  node.innerHTML = html;
+  buttonMarkup.set(node, html);
+  if (focusKey !== null) {
+    Array.from(node.querySelectorAll<HTMLButtonElement>(`button[${key}]`))
+      .find((button) => button.getAttribute(key) === focusKey)?.focus({ preventScroll: true });
+  }
+  return true;
+}
+
+function renderEffortButtons() {
+  const known = modelPresets.find((m) => m.id === draftSettings.model)?.efforts;
+  const supported = known?.length ? known : [...new Set([...ALL_EFFORTS, draftSettings.reasoningEffort])];
+  const html = supported
+    .map(
+      (ef) =>
+        `<button type="button" data-effort="${escapeHtml(ef)}" class="${ef === draftSettings.reasoningEffort ? "active" : ""}" aria-pressed="${ef === draftSettings.reasoningEffort}">${escapeHtml(ef)}</button>`
+    )
+    .join("");
+  if (!setButtonList(el.effortSeg, html, "data-effort")) return;
+  el.effortSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      draftSettings.reasoningEffort = btn.dataset.effort || "high";
+      settingsRevision += 1;
+      syncSettingsUi();
+    });
+  });
+}
+
+function renderModelChips() {
+  const html = modelPresets
+    .map(
+      (m) =>
+        `<button type="button" class="chip ${m.id === draftSettings.model ? "active" : ""}" data-model="${escapeHtml(m.id)}" aria-pressed="${m.id === draftSettings.model}">${escapeHtml(m.id)}</button>`
+    )
+    .join("");
+  if (!setButtonList(el.modelChips, html, "data-model")) return;
+  el.modelChips.querySelectorAll<HTMLButtonElement>(".chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      setDraftModel(chip.dataset.model || "gpt-6.2-sol");
+      settingsRevision += 1;
+      syncSettingsUi();
+    });
+  });
+}
+
+function syncSettingsUi() {
+  if (document.activeElement !== el.inputModel) {
+    el.inputModel.value = draftSettings.model;
+  }
+  el.settingsSummary.textContent = `${draftSettings.model} · ${draftSettings.reasoningEffort}`;
+  renderModelChips();
+  renderEffortButtons();
+  el.sandboxSeg.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+    const active = b.dataset.sandbox === draftSettings.sandbox;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+}
+
+function updateScopeUi(counts?: { session: number; all: number }) {
+  el.scopePills.querySelectorAll<HTMLButtonElement>(".scope-btn").forEach((btn) => {
+    const sc = btn.dataset.scope as "session" | "all";
+    const active = sc === viewScope;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+    if (sc === "session") {
+      btn.textContent = !boundSessionId ? "当前会话 (未绑定)" : counts ? `当前会话 (${counts.session})` : "当前会话";
+    } else {
+      btn.textContent = counts ? `全部历史 (${counts.all})` : "全部历史";
+    }
+  });
+}
+
+function renderSessionPicker() {
+  const options = sessionDirectory.map(({ sessionId, label, jobCount, pinCount, messageCount }) => ({
+    id: sessionId,
+    text: `${label} · ${jobCount}任务 / ${pinCount + messageCount}黑板`,
+  }));
+  if (!boundSessionId) {
+    options.unshift({ id: "", text: "选择会话（未绑定）..." });
+  } else if (!options.some(({ id }) => id === boundSessionId)) {
+    options.unshift({ id: boundSessionId, text: boundSessionId.slice(0, 12) });
+  }
+  const signature = JSON.stringify(options);
+  if (renderedSessionOptions !== signature) {
+    el.sessionSelect.replaceChildren(...options.map(({ id, text }) => {
+      const option = new Option(text, id);
+      option.disabled = id === "";
+      return option;
+    }));
+    renderedSessionOptions = signature;
+  }
+  el.sessionSelect.value = boundSessionId ?? "";
+}
+
+function scopeArgs(): Record<string, string> {
+  return {
+    scope: viewScope,
+    ...(boundSessionId ? { session_id: boundSessionId } : {}),
+  };
+}
+
+function jobActionArgs(jobId: string): Record<string, string> {
+  const unscopedHistoryJob = viewScope === "all" && !currentSnapshot?.selectedJob?.sessionId;
+  return unscopedHistoryJob ? { scope: "all", job_id: jobId } : { ...scopeArgs(), job_id: jobId };
+}
+
+function updateClearHistoryButton() {
+  el.btnClearHistory.disabled = clearingHistory || scopePending ||
+    !currentSnapshot?.jobs.some((j) => j.status !== "running" && !j.worktreePath);
+}
+
+function switchView(view: "jobs" | "board") {
+  activeView = view;
+  el.jobsView.hidden = view !== "jobs";
+  el.boardView.hidden = view !== "board";
+  for (const [button, active] of [[el.viewJobs, view === "jobs"], [el.viewBoard, view === "board"]] as const) {
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  if (view === "board" && boundSessionId && initialized && !pendingMutations) void fetchSnapshot(false);
+}
+
+function renderBoard(snap: Snapshot | null) {
+  const board = boundSessionId && snap?.board?.sessionId === boundSessionId ? snap.board : null;
+  el.viewBoard.textContent = board ? `协作黑板 (${board.messages.length})` : "协作黑板";
+  el.boardUnbound.hidden = Boolean(board);
+  el.boardBound.hidden = !board;
+  if (!board) {
+    el.boardUnbound.textContent = boundSessionId
+      ? "正在加载当前会话的黑板…"
+      : UNBOUND_BOARD_NOTICE;
+    return;
+  }
+
+  const targets = [...new Set(["all", "overseer", ...(snap?.boardAgentNames ?? [])])];
+  const selectedTarget = el.boardTarget.value;
+  if (selectedTarget && !targets.includes(selectedTarget) && document.activeElement === el.boardTarget) {
+    targets.push(selectedTarget);
+  }
+  const options = targets.map((target) => `<option value="${escapeHtml(target)}">@${escapeHtml(target)}</option>`).join("");
+  if (buttonMarkup.get(el.boardTarget) !== options) {
+    el.boardTarget.innerHTML = options;
+    el.boardTarget.value = targets.includes(selectedTarget) ? selectedTarget : "all";
+    buttonMarkup.set(el.boardTarget, options);
+  }
+
+  const focusedUnpin = el.boardPins.contains(document.activeElement);
+  setButtonList(el.boardPins, board.pins.map((pin) => `
+    <article class="board-entry">
+      <div class="board-entry-head">
+        <strong>${escapeHtml(pin.title)}</strong>
+        <code class="board-meta">${escapeHtml(pin.key)}</code>
+        <span class="board-meta">· ${escapeHtml(pin.updatedBy)}</span>
+        <button type="button" class="soft" data-pin-key="${escapeHtml(pin.key)}" aria-label="取消置顶 ${escapeHtml(pin.title)}">取消置顶</button>
+      </div>
+      <div class="board-text">${escapeHtml(pin.content)}</div>
+    </article>`).join("") || '<p class="empty">暂无置顶契约</p>', "data-pin-key");
+  if (focusedUnpin && !el.boardPins.contains(document.activeElement)) el.boardPinsHeading.focus({ preventScroll: true });
+
+  const messages = board.messages.map((message) => {
+    const type = BOARD_TYPES.has(message.type) ? message.type : "note";
+    const time = new Date(message.ts);
+    return `<article class="board-entry">
+      <div class="board-entry-head">
+        <span class="badge board-role">${escapeHtml(message.from)}</span>
+        <span class="board-meta">→ @${escapeHtml(message.to)}</span>
+        <span class="badge board-type ${type}">${type}</span>
+        <time class="board-meta" datetime="${escapeHtml(message.ts)}">${escapeHtml(time.toLocaleString())}</time>
+      </div>
+      <div class="board-text">${escapeHtml(message.body)}</div>
+    </article>`;
+  }).join("") || '<p class="empty">暂无留言</p>';
+  if (buttonMarkup.get(el.boardMessages) !== messages) {
+    el.boardMessages.innerHTML = messages;
+    buttonMarkup.set(el.boardMessages, messages);
+  }
+}
+
+function renderSnapshot(snap: Snapshot) {
+  if (viewScope === "all" && boundSessionId && !snap.activeSessionId && snap.counts && currentSnapshot?.counts) {
+    snap = {
+      ...snap,
+      counts: { ...snap.counts, session: currentSnapshot.counts.session },
+      board: currentSnapshot.board,
+      boardAgentNames: currentSnapshot.boardAgentNames,
+    };
+  }
+  currentSnapshot = snap;
+  sessionDirectory = snap.sessions;
+  renderSessionPicker();
+  renderBoard(snap);
+  if (Array.isArray(snap.models) && snap.models.length > 0) {
+    modelPresets = snap.models;
+  }
+
+  el.engineDot.className = "dot";
+  if (snap.engine.runningJobs > 0) {
+    el.engineDot.classList.add("busy");
+    el.engineText.textContent = `施工中 · ${snap.engine.runningJobs}`;
+    el.btnEngine.textContent = "重启引擎";
+  } else if (snap.engine.state === "ready") {
+    el.engineDot.classList.add("ready");
+    el.engineText.textContent = "已就绪";
+    el.btnEngine.textContent = "停止引擎";
+  } else if (snap.engine.state === "starting") {
+    el.engineDot.classList.add("busy");
+    el.engineText.textContent = "启动中";
+    el.btnEngine.textContent = "停止引擎";
+  } else if (snap.engine.state === "error") {
+    el.engineDot.classList.add("error");
+    el.engineText.textContent = "异常";
+    el.btnEngine.textContent = "重启引擎";
+  } else {
+    el.engineText.textContent = "待命";
+    el.btnEngine.textContent = "预热引擎";
+  }
+
+  if (snap.engine.lastError) {
+    el.engineError.style.display = "block";
+    el.engineError.textContent = snap.engine.lastError;
+  } else {
+    el.engineError.style.display = "none";
+    el.engineError.textContent = "";
+  }
+
+  if (!isSettingsDirty()) {
+    draftSettings = { ...snap.settings };
+    syncSettingsUi();
+  } else {
+    renderModelChips();
+    renderEffortButtons();
+  }
+
+  updateScopeUi(snap.counts);
+  updateClearHistoryButton();
+
+  if (!selectedJobId || (snap.selectedJob?.jobId !== selectedJobId && !snap.jobs.some((j) => j.jobId === selectedJobId))) {
+    selectedJobId = snap.selectedJob?.jobId ?? null;
+  }
+
+  if (snap.jobs.length === 0) {
+    renderedJobId = null;
+    const emptyMsg =
+      viewScope === "session"
+        ? boundSessionId
+          ? "当前会话暂无派活记录。在对话里说「让 codex 做 xxx」即可派发，或切到「全部历史」查看以往任务。"
+          : UNBOUND_JOBS_NOTICE
+        : "暂无派活记录。在对话里说「让 codex 做 xxx」即可派发。";
+    setButtonList(el.jobsList, `<div class="empty">${emptyMsg}</div>`, "data-job-id");
+    el.detailCard.style.display = "none";
+    return;
+  }
+
+  const jobsHtml = snap.jobs
+    .map((j) => {
+      const st = safeStatus(j.status);
+      const sel = j.jobId === selectedJobId ? "selected" : "";
+      const whipBadge =
+        j.whipCount > 0 ? `<span class="badge whip">第 ${j.whipCount} 鞭</span>` : "";
+      const dur = fmtDuration(j.startedAt, j.finishedAt);
+      return `
+        <button type="button" class="job-item ${sel}" data-job-id="${escapeHtml(j.jobId)}" aria-current="${j.jobId === selectedJobId ? "true" : "false"}">
+          <div class="job-top">
+            <span class="job-title">${escapeHtml(j.title)}</span>
+            <span class="badge ${st}">${statusLabel(st)}</span>
+          </div>
+          <div class="badges">
+            <span class="badge board-role">${escapeHtml(j.agentName)}</span>
+            ${j.worktreePath ? '<span class="badge meta">worktree</span>' : ""}
+            <span class="badge meta">${escapeHtml(j.model)} · ${escapeHtml(j.reasoningEffort)}</span>
+            <span class="badge meta">${escapeHtml(j.sandbox)}</span>
+            ${whipBadge}
+            <span class="badge meta">${escapeHtml(dur)}</span>
+          </div>
+        </button>`;
+    })
+    .join("");
+
+  if (setButtonList(el.jobsList, jobsHtml, "data-job-id")) {
+    el.jobsList.querySelectorAll<HTMLButtonElement>(".job-item").forEach((item) => {
+      item.addEventListener("click", () => {
+        const id = item.dataset.jobId;
+        if (id && id !== selectedJobId) {
+          selectJob(id, currentSnapshot?.jobs.find((job) => job.jobId === id)?.sessionId);
+        }
+      });
+    });
+  }
+
+  const detail = snap.selectedJob;
+  if (!detail || (selectedJobId && detail.jobId !== selectedJobId)) {
+    el.detailCard.style.display = "none";
+    renderedJobId = null;
+    return;
+  }
+
+  const switchedJob = renderedJobId !== detail.jobId;
+  renderedJobId = detail.jobId;
+  el.btnAbortJob.disabled = false;
+  el.btnDeleteJob.disabled = false;
+
+  const detailStatus = safeStatus(detail.status);
+  el.detailCard.style.display = "flex";
+  el.detailTitle.textContent = detail.title;
+  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
+  el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
+
+  if (switchedJob) {
+    el.whipNote.value = whipDraftByJob.get(detail.jobId) || "";
+    el.btnSendWhip.disabled = false;
+  }
+
+  if (detail.events.length === 0) {
+    el.tabEvents.innerHTML = '<div style="color:var(--ink-3)">等待实时事件流...</div>';
+  } else {
+    const nearBottom =
+      el.tabEvents.scrollHeight - el.tabEvents.scrollTop - el.tabEvents.clientHeight < 40;
+    el.tabEvents.innerHTML = detail.events
+      .map(
+        (ev) =>
+          `<div class="event-line"><span class="event-time">${escapeHtml(fmtTime(ev.ts))}</span><span class="event-type">${escapeHtml(ev.type)}</span><span class="event-msg">${escapeHtml(ev.text)}</span></div>`
+      )
+      .join("");
+    if (nearBottom) {
+      el.tabEvents.scrollTop = el.tabEvents.scrollHeight;
+    }
+  }
+
+  if (detail.error) {
+    el.tabResponse.textContent = `错误：${detail.error}\n\n${detail.lastResponse || ""}`.trim();
+  } else {
+    el.tabResponse.textContent = detail.lastResponse || "（Codex 尚未返回最终回复）";
+  }
+
+  if (detail.prompts !== undefined) {
+    renderPrompts(detail.prompts, switchedJob);
+  } else if (switchedJob) {
+    renderedPrompts = null;
+  }
+
+  const files = detail.changedFiles || [];
+  const filesHtml = files.map((f) =>
+    `<button type="button" class="file-pill" data-uri="${escapeHtml(f.fileUri || "")}" title="点击打开文件">${escapeHtml(f.status)} ${escapeHtml(f.path)}</button>`
+  ).join("");
+  if (setButtonList(el.diffFiles, filesHtml, "data-uri")) {
+    el.diffFiles.querySelectorAll<HTMLButtonElement>(".file-pill").forEach((pill) => {
+      pill.addEventListener("click", async () => {
+        const uri = pill.dataset.uri;
+        if (!uri) return;
+        try {
+          const res = await app.request(
+            {
+              method: "com.google.antigravity/toggle-aux-pane",
+              params: { tabType: "fileView", uri },
+            },
+            z.object({ isError: z.boolean().optional() }).passthrough()
+          );
+          if (res?.isError) {
+            showToast(el.whipToast, "当前视图不支持直接打开文件标签页", true);
+          }
+        } catch {
+          showToast(el.whipToast, "当前视图不支持直接打开文件标签页", true);
+        }
+      });
+    });
+  }
+  const diffPrefix = detail.isLiveWorktreeDiff ? "[当前工作区实时 Diff]\n" : "";
+  el.diffContent.textContent = detail.diffText || detail.diffStat
+    ? `${diffPrefix}${detail.diffText || detail.diffStat}`
+    : "（当前工作目录暂无 git diff 改动，或非 git 仓库）";
+
+  el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
+  el.btnDeleteJob.style.display = detailStatus === "running" || detail.worktreePath ? "none" : "inline-block";
+  el.whipBox.style.display = canSendMessage && detail.threadId ? "flex" : "none";
+}
+
+function renderPrompts(prompts: JobPrompt[], switchedJob: boolean) {
+  const previous = renderedPrompts;
+  if (!switchedJob && previous && previous.length === prompts.length && prompts.every((prompt, index) => {
+    const prev = previous[index];
+    return prompt.whipCount === prev.whipCount && prompt.text === prev.text && prompt.ts === prev.ts;
+  })) return;
+
+  if (switchedJob) promptScrollTop = 0;
+  else if (!el.tabPrompts.hidden) promptScrollTop = el.tabPrompts.scrollTop;
+
+  const content = document.createDocumentFragment();
+  if (!prompts.length) {
+    const hint = document.createElement("p");
+    hint.className = "empty";
+    hint.textContent = "（该历史任务早于派活指令记录功能，暂无已保存的派活内容）";
+    content.append(hint);
+  }
+  for (const prompt of prompts) {
+    const entry = document.createElement("article");
+    entry.className = "prompt-entry";
+    const header = document.createElement("header");
+    header.className = "prompt-header";
+    const label = document.createElement("strong");
+    label.textContent = prompt.whipCount === 0 ? "初始派活" : `第 ${prompt.whipCount} 鞭返工`;
+    const time = document.createElement("time");
+    time.dateTime = prompt.ts;
+    time.textContent = new Date(prompt.ts).toLocaleString();
+    header.append(label, time);
+    const body = document.createElement("p");
+    body.className = "prompt-text";
+    body.textContent = prompt.text;
+    entry.append(header, body);
+    content.append(entry);
+  }
+  el.tabPrompts.replaceChildren(content);
+  if (!el.tabPrompts.hidden) el.tabPrompts.scrollTop = promptScrollTop;
+  renderedPrompts = prompts;
+}
+
+function updateActiveTab() {
+  document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((b) => {
+    const active = b.dataset.tab === activeTab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
+  el.tabEvents.style.display = activeTab === "events" ? "block" : "none";
+  el.tabResponse.style.display = activeTab === "response" ? "block" : "none";
+  const promptsHidden = activeTab !== "prompts";
+  if (el.tabPrompts.hidden !== promptsHidden) {
+    if (promptsHidden) promptScrollTop = el.tabPrompts.scrollTop;
+    el.tabPrompts.hidden = promptsHidden;
+    if (!promptsHidden) el.tabPrompts.scrollTop = promptScrollTop;
+  }
+  el.tabDiff.style.display = activeTab === "diff" ? "block" : "none";
+  el.btnRefreshDiff.style.display = activeTab === "diff" ? "inline-block" : "none";
+}
+
+function scheduleNextPoll(ms: number) {
+  if (pollTimer !== null) window.clearTimeout(pollTimer);
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    if (!pendingMutations) void fetchSnapshot(false);
+  }, ms);
+}
+
+function beginViewRequest(): number {
+  if (pollTimer !== null) window.clearTimeout(pollTimer);
+  pollTimer = null;
+  return ++viewSeq;
+}
+
+type SnapshotResult = {
+  isError?: boolean;
+  structuredContent?: Snapshot;
+  content?: Array<{ text?: string }>;
+};
+
+function applySnapshot(seq: number, snap?: Snapshot) {
+  if (seq !== viewSeq || !snap || snap.scope !== viewScope) return;
+  if (snap.activeSessionId && snap.activeSessionId !== boundSessionId) return;
+  if (viewScope === "session" && (snap.activeSessionId ?? null) !== boundSessionId) return;
+  if (snap.board && snap.board.sessionId !== boundSessionId) return;
+  scopePending = false;
+  renderSnapshot(snap);
+}
+
+function resetScopeView() {
+  scopePending = true;
+  selectedJobId = null;
+  renderedJobId = null;
+  el.detailCard.style.display = "none";
+  const notice = viewScope === "session" && !boundSessionId ? UNBOUND_JOBS_NOTICE : "";
+  setButtonList(el.jobsList, notice ? `<div class="empty">${notice}</div>` : "", "data-job-id");
+  updateClearHistoryButton();
+  updateScopeUi();
+}
+
+function resetSessionBinding(sessionId: string | null, jobId: string | null = null, scope: "session" | "all" = "session") {
+  beginViewRequest();
+  boundSessionId = sessionId;
+  currentSnapshot = null;
+  viewScope = scope;
+  resetScopeView();
+  selectedJobId = jobId;
+  activeTab = "events";
+  updateActiveTab();
+  el.tabEvents.replaceChildren();
+  el.tabResponse.replaceChildren();
+  el.tabPrompts.replaceChildren();
+  renderedPrompts = null;
+  promptScrollTop = 0;
+  el.diffContent.replaceChildren();
+  setButtonList(el.diffFiles, "", "data-uri");
+  el.whipNote.value = "";
+  el.whipToast.textContent = "";
+  el.btnSendWhip.disabled = false;
+  boardMutation = null;
+  el.boardComposer.removeAttribute("aria-busy");
+  el.boardBody.value = "";
+  el.boardType.value = "note";
+  el.boardTarget.value = "all";
+  el.boardConfirmRow.hidden = true;
+  el.boardClear.setAttribute("aria-expanded", "false");
+  el.boardToast.textContent = "";
+  setButtonList(el.boardPins, "", "data-pin-key");
+  el.boardMessages.replaceChildren();
+  buttonMarkup.delete(el.boardMessages);
+  renderSessionPicker();
+  renderBoard(null);
+}
+
+function selectJob(jobId: string, jobSessionId?: string) {
+  if (viewScope === "all" && jobSessionId && jobSessionId !== boundSessionId) {
+    resetSessionBinding(jobSessionId, jobId, "all");
+  } else {
+    selectedJobId = jobId;
+    renderedJobId = null;
+    el.detailCard.style.display = "none";
+  }
+  if (initialized) void fetchSnapshot(false);
+}
+
+async function mutateSnapshot(
+  name: string,
+  args: Record<string, string>,
+  onResult?: (res: SnapshotResult, current: boolean) => void
+) {
+  const seq = beginViewRequest();
+  pendingMutations += 1;
+  try {
+    const res = await app.callServerTool({ name, arguments: args }) as SnapshotResult;
+    onResult?.(res, seq === viewSeq);
+    applySnapshot(seq, res.structuredContent);
+    return seq === viewSeq ? res : undefined;
+  } catch (error) {
+    if (seq === viewSeq) throw error;
+  } finally {
+    pendingMutations -= 1;
+    if (!pendingMutations && fetchingSeq !== viewSeq) scheduleNextPoll(seq === viewSeq ? 1500 : 0);
+  }
+}
+
+async function fetchSnapshot(refreshGit = false) {
+  const reqSeq = beginViewRequest();
+  fetchingSeq = reqSeq;
+  const requestedJobId = selectedJobId;
+  let nextMs = 4500;
+  try {
+    const res = (await app.callServerTool({
+      name: "app_get_snapshot",
+      arguments: {
+        ...scopeArgs(),
+        ...(requestedJobId ? { job_id: requestedJobId } : {}),
+        ...(refreshGit ? { refresh_git: true } : {}),
+        ...(activeTab === "prompts" ? { include_prompts: true } : {}),
+      },
+    })) as SnapshotResult;
+
+    // Discard stale responses from earlier polls or old selections
+    if (reqSeq !== viewSeq) return;
+
+    if (res?.isError || !res?.structuredContent) {
+      if (currentSnapshot) currentSnapshot = { ...currentSnapshot, board: null, boardAgentNames: [] };
+      renderBoard(null);
+      el.engineDot.className = "dot error";
+      el.engineText.textContent = "拉取失败";
+      return;
+    }
+
+    const snap = res.structuredContent;
+    // An unbound request can resolve to a session when the host supplies conversation metadata.
+    if (!boundSessionId && snap.activeSessionId &&
+        (!requestedSessionId || snap.activeSessionId === requestedSessionId)) {
+      resetSessionBinding(snap.activeSessionId);
+      void fetchSnapshot(false);
+      return;
+    }
+    applySnapshot(reqSeq, snap);
+    nextMs = snap.engine.runningJobs > 0 || (activeView === "board" && boundSessionId) ? 1500 : 4500;
+  } catch {
+    if (reqSeq !== viewSeq) return;
+    el.engineDot.className = "dot error";
+    el.engineText.textContent = "连接断开";
+  } finally {
+    if (fetchingSeq === reqSeq) fetchingSeq = 0;
+    if (reqSeq === viewSeq) {
+      scheduleNextPoll(nextMs);
+    }
+  }
+}
+
+async function changeBoard(name: string, args: Record<string, string>, onSuccess?: () => void) {
+  const sessionId = boundSessionId;
+  if (!sessionId || boardMutation) return;
+  const mutation = Symbol();
+  boardMutation = mutation;
+  el.boardComposer.setAttribute("aria-busy", "true");
+  try {
+    await mutateSnapshot(name, { ...args, session_id: sessionId }, (result) => {
+      if (boardMutation !== mutation) return;
+      if (result.isError) {
+        showToast(el.boardToast, result.content?.[0]?.text || "黑板操作失败", true);
+      } else {
+        onSuccess?.();
+        showToast(el.boardToast, "黑板已更新");
+      }
+    });
+  } catch (error) {
+    if (boardMutation === mutation) showToast(el.boardToast, String(error), true);
+  } finally {
+    if (boardMutation === mutation) {
+      boardMutation = null;
+      el.boardComposer.removeAttribute("aria-busy");
+      if (!pendingMutations) void fetchSnapshot(false);
+    }
+  }
+}
+
+function setBoardClearConfirmation(open: boolean) {
+  el.boardConfirmRow.hidden = !open;
+  el.boardClear.setAttribute("aria-expanded", String(open));
+  (open ? el.boardCancel : el.boardClear).focus();
+}
+
+el.viewJobs.addEventListener("click", () => switchView("jobs"));
+el.viewBoard.addEventListener("click", () => switchView("board"));
+el.sessionSelect.addEventListener("change", () => {
+  const sessionId = el.sessionSelect.value;
+  if (!sessionId || sessionId === boundSessionId) return;
+  resetSessionBinding(sessionId);
+  void fetchSnapshot(false);
+});
+el.boardComposer.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const draft = el.boardBody.value;
+  if (!draft.trim()) {
+    showToast(el.boardToast, "请输入留言", true);
+    el.boardBody.focus();
+    return;
+  }
+  void changeBoard("app_board_post", {
+    body: draft,
+    to: el.boardTarget.value,
+    type: el.boardType.value,
+  }, () => {
+    if (el.boardBody.value === draft) el.boardBody.value = "";
+  });
+});
+el.boardPins.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-pin-key]");
+  if (button?.dataset.pinKey) void changeBoard("app_board_unpin", { key: button.dataset.pinKey });
+});
+el.boardClear.addEventListener("click", () => setBoardClearConfirmation(el.boardConfirmRow.hidden));
+el.boardCancel.addEventListener("click", () => setBoardClearConfirmation(false));
+el.boardConfirm.addEventListener("click", () => {
+  setBoardClearConfirmation(false);
+  void changeBoard("app_board_clear", {});
+});
+
+el.settingsToggle.addEventListener("click", () => {
+  settingsCollapsed = !settingsCollapsed;
+  el.settingsBody.classList.toggle("collapsed", settingsCollapsed);
+  el.settingsToggle.setAttribute("aria-expanded", String(!settingsCollapsed));
+});
+
+el.inputModel.addEventListener("input", () => {
+  setDraftModel(el.inputModel.value.trim());
+  settingsRevision += 1;
+  syncSettingsUi();
+});
+
+el.sandboxSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    draftSettings.sandbox = btn.dataset.sandbox || "workspace-write";
+    settingsRevision += 1;
+    syncSettingsUi();
+  });
+});
+
+el.btnSaveSettings.addEventListener("click", async () => {
+  const model = el.inputModel.value.trim();
+  if (!model) {
+    showToast(el.saveToast, "模型名不能为空", true);
+    return;
+  }
+  const savingRevision = settingsRevision;
+  el.btnSaveSettings.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_update_settings", {
+      ...scopeArgs(),
+      model,
+      reasoning_effort: draftSettings.reasoningEffort,
+      sandbox: draftSettings.sandbox,
+      ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
+    }, (result) => {
+      if (!result.isError && settingsRevision === savingRevision) savedRevision = savingRevision;
+    });
+
+    if (!res) return;
+    if (res.isError) {
+      showToast(el.saveToast, "保存失败", true);
+      return;
+    }
+    showToast(el.saveToast, "已保存，下一单生效");
+  } catch (e) {
+    showToast(el.saveToast, `保存失败: ${String(e)}`, true);
+  } finally {
+    el.btnSaveSettings.disabled = false;
+  }
+});
+
+el.btnRefresh.addEventListener("click", () => void fetchSnapshot(false));
+el.btnRefreshDiff.addEventListener("click", () => void fetchSnapshot(true));
+
+el.btnEngine.addEventListener("click", async () => {
+  el.btnEngine.disabled = true;
+  try {
+    const state = currentSnapshot?.engine.state;
+    const action =
+      state === "idle"
+        ? "start"
+        : state === "ready" && (currentSnapshot?.engine.runningJobs ?? 0) === 0
+          ? "stop"
+          : "restart";
+    const res = await mutateSnapshot("app_control_engine", {
+      ...scopeArgs(),
+      action,
+      ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
+    });
+    if (res?.isError) showToast(el.saveToast, res.content?.[0]?.text || "引擎操作失败", true);
+  } catch (error) {
+    showToast(el.saveToast, String(error), true);
+  } finally {
+    el.btnEngine.disabled = false;
+  }
+});
+
+el.scopePills.querySelectorAll<HTMLButtonElement>(".scope-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const next = (btn.dataset.scope as "session" | "all") || "session";
+    if (next !== viewScope) {
+      viewScope = next;
+      resetScopeView();
+      void fetchSnapshot(false);
+    }
+  });
+});
+
+el.btnClearHistory.addEventListener("click", async () => {
+  if (scopePending || clearingHistory) return;
+  clearingHistory = true;
+  updateClearHistoryButton();
+  try {
+    const res = await mutateSnapshot("app_clear_history", scopeArgs(), (result, current) => {
+      if (current && !result.isError) {
+        selectedJobId = null;
+        renderedJobId = null;
+      }
+    });
+    if (res?.isError) showToast(el.saveToast, res.content?.[0]?.text || "清除历史失败", true);
+  } catch (error) {
+    showToast(el.saveToast, String(error), true);
+  } finally {
+    clearingHistory = false;
+    updateClearHistoryButton();
+  }
+});
+
+document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeTab = (btn.dataset.tab as DetailTab) || "events";
+    updateActiveTab();
+    if (activeTab === "prompts" && initialized && !pendingMutations) {
+      void fetchSnapshot(false);
+    }
+  });
+});
+
+el.btnAbortJob.addEventListener("click", async () => {
+  const targetId = renderedJobId;
+  if (!targetId) return;
+  el.btnAbortJob.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_abort_job", jobActionArgs(targetId));
+    if (res?.isError) {
+      showToast(el.whipToast, res.content?.[0]?.text || "急停失败", true);
+    }
+  } catch (error) {
+    showToast(el.whipToast, String(error), true);
+  } finally {
+    if (renderedJobId === targetId) el.btnAbortJob.disabled = false;
+  }
+});
+
+el.btnDeleteJob.addEventListener("click", async () => {
+  const targetId = renderedJobId;
+  if (!targetId) return;
+  el.btnDeleteJob.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_delete_job", jobActionArgs(targetId), (result, current) => {
+      if (result.isError) return;
+      whipDraftByJob.delete(targetId);
+      if (current && selectedJobId === targetId) selectedJobId = null;
+    });
+    if (res?.isError) {
+      showToast(el.whipToast, res.content?.[0]?.text || "无法删除", true);
+      return;
+    }
+  } catch (error) {
+    showToast(el.whipToast, String(error), true);
+  } finally {
+    if (renderedJobId === targetId) el.btnDeleteJob.disabled = false;
+  }
+});
+
+el.whipNote.addEventListener("input", () => {
+  if (renderedJobId) whipDraftByJob.set(renderedJobId, el.whipNote.value);
+});
+
+el.btnSendWhip.addEventListener("click", async () => {
+  const note = el.whipNote.value.trim();
+  const targetId = renderedJobId;
+  if (!note || !targetId) {
+    showToast(el.whipToast, "请先输入整改意见", true);
+    return;
+  }
+  el.btnSendWhip.disabled = true;
+  try {
+    const res = (await app.sendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `请调用 Codex 监工的 codex_whip 工具对任务 ${targetId} 抽鞭子返工，具体要求：${note}`,
+        },
+      ],
+    })) as { isError?: boolean } | undefined;
+    if (renderedJobId !== targetId) return;
+    if (res?.isError) {
+      showToast(el.whipToast, "发送被宿主拒绝，内容已保留", true);
+      return;
+    }
+    el.whipNote.value = "";
+    whipDraftByJob.delete(targetId);
+    showToast(el.whipToast, "已发回对话");
+  } catch (e) {
+    if (renderedJobId === targetId) showToast(el.whipToast, `发送失败: ${String(e)}`, true);
+  } finally {
+    if (renderedJobId === targetId) el.btnSendWhip.disabled = false;
+  }
+});
+
+app.ontoolinput = ({ arguments: args }) => {
+  const sid = typeof args?.session_id === "string" && args.session_id.trim() ? args.session_id : null;
+  requestedSessionId = sid;
+  if (sid && sid !== boundSessionId) {
+    resetSessionBinding(null);
+  }
+  if (sid && sid === boundSessionId && typeof args?.job_id === "string") {
+    selectJob(args.job_id);
+  }
+};
+
+app.ontoolresult = (result) => {
+  const sc = result.structuredContent as Pick<Snapshot, "engine" | "settings" | "activeSessionId" | "selectedJob"> | undefined;
+  if (result.isError || !sc?.engine || !sc.settings) return;
+
+  const sid = sc.activeSessionId;
+  if (requestedSessionId && sid !== requestedSessionId) return;
+  const bindsSession = sid && sid !== boundSessionId;
+  if (bindsSession) {
+    resetSessionBinding(sid, sc.selectedJob?.jobId);
+  }
+  // Host tool results are unsolicited. Fetch the current view instead of rendering their payload.
+  if (initialized && (!pendingMutations || bindsSession)) void fetchSnapshot(false);
+};
+
+async function init() {
+  await app.connect();
+  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+  canSendMessage = Boolean(caps && (caps.message || caps.sendMessage));
+  updateActiveTab();
+  renderSessionPicker();
+  renderBoard(currentSnapshot);
+  updateScopeUi();
+  syncSettingsUi();
+  updateClearHistoryButton();
+  initialized = true;
+  await fetchSnapshot(false);
+}
+
+void init();

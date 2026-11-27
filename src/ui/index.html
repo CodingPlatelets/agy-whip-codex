@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codex 监工</title>
+  <style>
+    :root {
+      --canvas: #f7f7f8;
+      --surface: #ffffff;
+      --surface-subtle: #f1f2f4;
+      --surface-hover: #eaecf0;
+      --ink-1: #141518;
+      --ink-2: #5b616e;
+      --ink-3: #646b78;
+      --accent: #1d4ed8;
+      --accent-soft: #eef4ff;
+      --ok: #047857;
+      --ok-soft: #ecfdf5;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --err: #b91c1c;
+      --err-soft: #fef2f2;
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px rgba(15, 23, 42, 0.035);
+      --shadow-pill: 0 1px 3px rgba(15, 23, 42, 0.08);
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      --radius-lg: 16px;
+      --radius-md: 11px;
+      --radius-sm: 8px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--canvas);
+      color: var(--ink-1);
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.55;
+      padding: 18px 16px 28px;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      max-width: 840px;
+      margin: 0 auto;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 2px 4px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--ink-1);
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: var(--ink-3);
+      flex-shrink: 0;
+    }
+    .dot.ready { background: var(--ok); }
+    .dot.busy { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+    .dot.error { background: var(--err); }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.82); }
+    }
+
+    .engine-error {
+      display: none;
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      background: var(--err-soft);
+      color: var(--err);
+      font-size: 12px;
+      word-break: break-word;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-2);
+      background: transparent;
+      border: none;
+      border-radius: var(--radius-sm);
+      padding: 6px 11px;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
+    }
+    button:hover:not(:disabled) {
+      background: var(--surface-hover);
+      color: var(--ink-1);
+    }
+    button:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+    button:focus-visible {
+      outline: 2px solid rgba(29, 78, 216, 0.35);
+      outline-offset: 1px;
+    }
+    button:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--ink-1);
+      color: #ffffff;
+      padding: 7px 14px;
+      border-radius: var(--radius-md);
+    }
+    button.primary:hover:not(:disabled) {
+      background: #2b2f38;
+      color: #ffffff;
+    }
+
+    button.soft {
+      background: var(--surface-subtle);
+      color: var(--ink-1);
+      border-radius: var(--radius-md);
+    }
+    button.soft:hover:not(:disabled) {
+      background: var(--surface-hover);
+    }
+
+    button.danger {
+      background: var(--err-soft);
+      color: var(--err);
+      border-radius: var(--radius-md);
+    }
+    button.danger:hover:not(:disabled) {
+      background: #fee2e2;
+      color: var(--err);
+    }
+
+    .surface {
+      background: var(--surface);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      text-align: left;
+      padding: 0;
+    }
+    .section-head:hover {
+      background: transparent;
+    }
+
+    .section-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      color: var(--ink-1);
+    }
+
+    .section-meta {
+      font-size: 11.5px;
+      color: var(--ink-3);
+      font-family: var(--mono);
+    }
+
+    .settings-body {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .settings-body.collapsed {
+      display: none;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .field-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink-2);
+    }
+
+    .field-hint {
+      font-size: 11px;
+      color: var(--ink-3);
+      font-weight: 400;
+    }
+
+    input[type="text"], textarea {
+      width: 100%;
+      background: var(--surface-subtle);
+      color: var(--ink-1);
+      border: none;
+      border-radius: var(--radius-md);
+      padding: 9px 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      outline: none;
+      transition: background 0.14s ease, box-shadow 0.14s ease;
+    }
+    textarea {
+      font-family: var(--font);
+      resize: vertical;
+      min-height: 64px;
+      line-height: 1.5;
+    }
+    input[type="text"]:focus, textarea:focus {
+      background: var(--surface);
+      box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.16);
+    }
+
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .chip {
+      font-size: 11.5px;
+      font-family: var(--mono);
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      color: var(--ink-2);
+    }
+    .chip:hover:not(:disabled) {
+      background: var(--surface-hover);
+      color: var(--ink-1);
+    }
+    .chip.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .seg {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(54px, 1fr));
+      gap: 4px;
+      padding: 4px;
+      border-radius: var(--radius-md);
+      background: var(--surface-subtle);
+    }
+
+    .seg button {
+      padding: 6px 8px;
+      font-size: 11.5px;
+      border-radius: var(--radius-sm);
+      color: var(--ink-2);
+      background: transparent;
+      text-align: center;
+    }
+    .seg button:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.55);
+      color: var(--ink-1);
+    }
+    .seg button.active {
+      background: var(--surface);
+      color: var(--ink-1);
+      font-weight: 600;
+      box-shadow: var(--shadow-pill);
+    }
+
+    .save-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 2px;
+    }
+
+    .toast {
+      font-size: 11.5px;
+      color: var(--ok);
+      min-height: 18px;
+    }
+    .toast.err { color: var(--err); }
+
+    .jobs-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .scope-pills {
+      display: inline-flex;
+      gap: 3px;
+      padding: 3px;
+      border-radius: var(--radius-md);
+      background: var(--surface-subtle);
+    }
+
+    .scope-btn {
+      font-size: 11px;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      color: var(--ink-2);
+    }
+    .scope-btn.active {
+      background: var(--surface);
+      color: var(--ink-1);
+      font-weight: 600;
+      box-shadow: var(--shadow-pill);
+    }
+
+    .jobs-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .empty {
+      text-align: center;
+      padding: 28px 16px;
+      color: var(--ink-3);
+      font-size: 12.5px;
+      background: var(--canvas);
+      border-radius: var(--radius-md);
+    }
+
+    .job-item {
+      width: 100%;
+      text-align: left;
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      background: var(--canvas);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      transition: background 0.14s ease, box-shadow 0.14s ease;
+    }
+    .job-item:hover:not(:disabled) {
+      background: var(--surface-subtle);
+    }
+    .job-item.selected {
+      background: var(--accent-soft);
+      box-shadow: inset 0 0 0 1.5px rgba(29, 78, 216, 0.18);
+    }
+
+    .job-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+    }
+
+    .job-title {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--ink-1);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+    }
+
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .badge.running { background: var(--accent-soft); color: var(--accent); }
+    .badge.completed { background: var(--ok-soft); color: var(--ok); }
+    .badge.failed { background: var(--err-soft); color: var(--err); }
+    .badge.aborted { background: var(--warn-soft); color: var(--warn); }
+    .badge.whip { background: var(--warn-soft); color: var(--warn); }
+    .badge.meta {
+      background: rgba(255, 255, 255, 0.72);
+      color: var(--ink-2);
+      font-family: var(--mono);
+    }
+
+    .tabs-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .tabs {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 4px;
+      border-radius: var(--radius-md);
+      background: var(--surface-subtle);
+    }
+
+    .tab-btn {
+      font-size: 11.5px;
+      padding: 5px 12px;
+      border-radius: var(--radius-sm);
+      color: var(--ink-2);
+    }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--ink-1);
+      font-weight: 600;
+      box-shadow: var(--shadow-pill);
+    }
+
+    .log-box, .diff-box, .resp-box {
+      background: var(--canvas);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      max-height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--ink-1);
+    }
+    .resp-box {
+      font-family: var(--font);
+      font-size: 12.5px;
+      line-height: 1.65;
+    }
+
+    .prompt-list {
+      display: grid;
+      gap: 12px;
+      max-height: 280px;
+      overflow: auto;
+      background: var(--surface);
+      border-radius: var(--radius-md);
+    }
+    .prompt-list:focus-visible { outline: 2px solid var(--accent); }
+    .prompt-entry {
+      min-width: 0;
+      padding: 12px 14px;
+      background: var(--canvas);
+      border-radius: var(--radius-md);
+    }
+    .prompt-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+      margin-bottom: 8px;
+    }
+    .prompt-header time { color: var(--ink-3); font-size: 11px; }
+    .prompt-text { white-space: pre-wrap; word-break: break-word; }
+
+    .event-line {
+      padding: 4px 0;
+      display: flex;
+      gap: 8px;
+    }
+    .event-time { color: var(--ink-3); flex-shrink: 0; }
+    .event-type { color: var(--accent); flex-shrink: 0; font-weight: 500; }
+    .event-msg { color: var(--ink-1); }
+
+    .file-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .file-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 4px 9px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .file-pill:hover:not(:disabled) {
+      background: #dbeafe;
+      color: var(--accent);
+    }
+
+    .action-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-top: 4px;
+    }
+
+    .action-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    [hidden] { display: none !important; }
+    .view-switcher { grid-template-columns: 1fr 1fr; }
+    .main-view, .board-stack, .board-list { display: flex; flex-direction: column; gap: 16px; }
+    .board-list { gap: 8px; }
+    .board-list .empty { padding: 12px 0; color: var(--ink-3); }
+    .board-entry {
+      padding: 11px 13px;
+      border-radius: var(--radius-md);
+      background: var(--canvas);
+    }
+    .board-entry-head, .board-fields {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+    }
+    .board-entry-head time { margin-inline-start: auto; }
+    .board-entry-head .soft { margin-inline-start: auto; }
+    .board-entry-head, .board-text { overflow-wrap: anywhere; }
+    .board-text { white-space: pre-wrap; margin-top: 5px; }
+    .board-meta { font-size: 11px; color: var(--ink-3); }
+    .board-role, .board-type.contract { background: var(--accent-soft); color: var(--accent); }
+    .board-type.question { background: var(--warn-soft); color: var(--warn); }
+    .board-type.blocker { background: var(--err-soft); color: var(--err); }
+    .board-type.handoff { background: var(--ok-soft); color: var(--ok); }
+    .board-type.review { background: #f3efff; color: #5b3b9f; }
+    .board-type.note { background: var(--surface-subtle); color: var(--ink-3); }
+    .board-fields label { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .board-fields select, .session-select {
+      padding: 6px 8px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      color: var(--ink-1);
+      font: inherit;
+    }
+    .board-fields select { max-width: 158px; }
+    .session-select {
+      width: 100%;
+      min-width: 0;
+      padding: 8px 10px;
+      text-overflow: ellipsis;
+    }
+    .board-fields select:focus-visible, .session-select:focus-visible { outline: 2px solid var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-title">Codex 监工</span>
+        <span class="status-chip" id="engine-pill">
+          <span class="dot" id="engine-dot"></span>
+          <span id="engine-text">待命</span>
+        </span>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" id="btn-refresh" title="刷新状态">刷新</button>
+        <button type="button" id="btn-engine" title="启动或停止底层官方 Codex 服务">预热引擎</button>
+      </div>
+    </header>
+
+    <nav class="seg view-switcher" aria-label="监工视图">
+      <button type="button" class="active" id="view-jobs" aria-pressed="true" aria-controls="jobs-view">任务监控</button>
+      <button type="button" id="view-board" aria-pressed="false" aria-controls="board-view">协作黑板</button>
+    </nav>
+
+    <select class="session-select" id="session-select" aria-label="选择会话">
+      <option value="" disabled selected>选择会话（未绑定）...</option>
+    </select>
+
+    <div class="engine-error" id="engine-error" role="alert"></div>
+
+    <div class="main-view" id="jobs-view">
+    <section class="surface">
+      <button type="button" class="section-head" id="settings-toggle" aria-expanded="true" aria-controls="settings-body">
+        <span class="section-title">模型与思考强度</span>
+        <span class="section-meta" id="settings-summary">gpt-6.2-sol · high</span>
+      </button>
+      <div class="settings-body" id="settings-body">
+        <div class="field">
+          <div class="field-label">
+            <label for="input-model">子代理模型</label>
+            <span class="field-hint">自动同步账号目录 · 支持手填</span>
+          </div>
+          <input type="text" id="input-model" value="gpt-6.2-sol" placeholder="例如 gpt-6.2-sol" />
+          <div class="chips" id="model-chips"></div>
+        </div>
+
+        <div class="field">
+          <div class="field-label">
+            <span>思考强度</span>
+            <span class="field-hint">model_reasoning_effort</span>
+          </div>
+          <div class="seg" id="effort-seg"></div>
+        </div>
+
+        <div class="field">
+          <div class="field-label">
+            <span>最高权限沙箱锁</span>
+            <span class="field-hint">限制执行上限</span>
+          </div>
+          <div class="seg" id="sandbox-seg">
+            <button type="button" data-sandbox="read-only">只读审查</button>
+            <button type="button" data-sandbox="workspace-write">工作区可写</button>
+            <button type="button" data-sandbox="danger-full-access">完全权限</button>
+          </div>
+        </div>
+
+        <div class="save-row">
+          <span class="toast" id="save-toast" role="status" aria-live="polite"></span>
+          <button type="button" class="primary" id="btn-save-settings">保存默认设置</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="surface">
+      <div class="jobs-toolbar">
+        <span class="section-title">任务监控</span>
+        <div style="display:flex; align-items:center; gap:6px;">
+          <div class="scope-pills" id="scope-pills" role="tablist">
+            <button type="button" class="scope-btn active" data-scope="session" role="tab">当前会话 (未绑定)</button>
+            <button type="button" class="scope-btn" data-scope="all" role="tab">全部历史</button>
+          </div>
+          <button type="button" id="btn-clear-history" title="清理当前视图下的非运行中历史记录" disabled>清空</button>
+        </div>
+      </div>
+      <div class="jobs-list" id="jobs-list">
+        <div class="empty">当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。</div>
+      </div>
+    </section>
+
+    <section class="surface" id="detail-card" style="display:none;">
+      <div class="section-head">
+        <span class="section-title" id="detail-title">任务详情</span>
+        <span class="section-meta" id="detail-meta"></span>
+      </div>
+
+      <div class="tabs-bar">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="events" role="tab">实时事件</button>
+          <button type="button" class="tab-btn" data-tab="response" role="tab">Codex 回复</button>
+          <button type="button" class="tab-btn" data-tab="diff" role="tab">Git Diff</button>
+          <button type="button" class="tab-btn" id="btn-tab-prompts" data-tab="prompts" role="tab" aria-controls="tab-prompts">派活指令</button>
+        </div>
+        <button type="button" class="soft" id="btn-refresh-diff" style="display:none;">刷新当前工作区 Diff</button>
+      </div>
+
+      <div id="tab-events" class="log-box"></div>
+      <div id="tab-response" class="resp-box" style="display:none;"></div>
+      <div id="tab-diff" style="display:none;">
+        <div class="file-list" id="diff-files"></div>
+        <div class="diff-box" id="diff-content"></div>
+      </div>
+      <div id="tab-prompts" class="prompt-list" role="tabpanel" aria-labelledby="btn-tab-prompts" tabindex="0" hidden></div>
+
+      <div class="action-bar">
+        <div class="action-row">
+          <div style="display:flex; gap:8px;">
+            <button type="button" class="danger" id="btn-abort-job" style="display:none;">一键急停</button>
+            <button type="button" class="soft" id="btn-delete-job">删除记录</button>
+          </div>
+          <span class="section-meta" id="detail-thread"></span>
+        </div>
+
+        <div id="whip-box" style="display:none; flex-direction:column; gap:8px;">
+          <textarea id="whip-note" placeholder="输入验收意见或整改要求，发回对话让我抽 Codex 鞭子返工..."></textarea>
+          <div class="action-row">
+            <span class="toast" id="whip-toast" role="status" aria-live="polite"></span>
+            <button type="button" class="primary" id="btn-send-whip">发回对话抽鞭子</button>
+          </div>
+        </div>
+      </div>
+    </section>
+    </div>
+
+    <section id="board-view" class="main-view" aria-label="协作黑板" hidden>
+      <p class="surface empty" id="board-unbound">可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。</p>
+      <div class="board-stack" id="board-bound" hidden>
+        <section class="surface">
+          <h2 class="section-title" id="board-pins-heading" tabindex="-1">置顶契约</h2>
+          <div class="board-list" id="board-pins"></div>
+        </section>
+        <section class="surface">
+          <h2 class="section-title">异步留言流</h2>
+          <div class="board-list" id="board-messages"></div>
+        </section>
+        <form class="surface" id="board-composer">
+          <div class="board-fields">
+            <label>发给 <select id="board-target"></select></label>
+            <label>类型
+              <select id="board-type">
+                <option value="note">note</option>
+                <option value="contract">contract</option>
+                <option value="question">question</option>
+                <option value="blocker">blocker</option>
+                <option value="handoff">handoff</option>
+                <option value="review">review</option>
+              </select>
+            </label>
+          </div>
+          <textarea id="board-body" aria-label="留言" placeholder="写下需要协作的事项…" maxlength="4000" required></textarea>
+          <div class="action-row">
+            <button type="button" class="soft" id="btn-board-clear" aria-expanded="false" aria-controls="board-confirm">清空黑板</button>
+            <button type="submit" class="primary" id="btn-board-post">贴到黑板</button>
+          </div>
+          <div class="action-row" id="board-confirm" hidden>
+            <span class="board-meta">清除本会话的置顶契约和留言？</span>
+            <div>
+              <button type="button" id="btn-board-cancel">取消</button>
+              <button type="button" class="danger" id="btn-board-confirm">确认清空</button>
+            </div>
+          </div>
+          <span class="toast" id="board-toast" role="status" aria-live="polite"></span>
+        </form>
+      </div>
+    </section>
+  </div>
+  <!--__APP_SCRIPT__-->
+</body>
+</html>
