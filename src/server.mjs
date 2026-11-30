@@ -12,9 +12,15 @@ import {
   boardPinFields, boardPostFields, boardReadFields, clearBoard, listBoardSummaries,
   postBoardMessage, readBoard, removeBoardPin, upsertBoardPin,
 } from "./board-store.mjs";
+import {
+  DEFAULT_DRAGON_SPEAK_LEVEL, DRAGON_SPEAK_ENUM, normalizeDragonSpeakLevel, createDragonSpeakTracker,
+} from "./dragon-speak.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
+const dragonSpeakTracker = createDragonSpeakTracker({
+  corpusPath: path.join(PLUGIN_ROOT, "skills", "codex-overseer", "references", "dragon-speak-corpus.md"),
+});
 
 function parseArg(flag) {
   const idx = process.argv.indexOf(flag);
@@ -34,6 +40,7 @@ const SIGNALS_DIR = path.join(DATA_DIR, "signals");
 fs.mkdirSync(SIGNALS_DIR, { recursive: true });
 
 const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
+const SETTINGS_LOCK = path.join(DATA_DIR, "settings.lock");
 const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
 const JOBS_LOCK = path.join(DATA_DIR, "jobs.lock");
 const APP_URI = "ui://codex-overseer/monitor.html";
@@ -52,6 +59,8 @@ const DEFAULT_SETTINGS = {
   sandbox: "workspace-write",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
+  dragonSpeakLevel: DEFAULT_DRAGON_SPEAK_LEVEL,
+  revision: 0,
 };
 
 const DEFAULT_MODEL_PRESETS = [
@@ -113,6 +122,8 @@ function sanitizeSettings(raw) {
     sandbox: sandboxRes.success ? sandboxRes.data : DEFAULT_SETTINGS.sandbox,
     approvalPolicy: "never", // Only non-interactive mode supported until approval UI exists
     maxWaitSeconds: maxWait,
+    dragonSpeakLevel: normalizeDragonSpeakLevel(obj.dragonSpeakLevel),
+    revision: Number.isSafeInteger(obj.revision) && obj.revision >= 0 ? obj.revision : 0,
   };
 }
 
@@ -196,9 +207,34 @@ let jobs = [];
 const activeJobs = new Map();
 let availableModels = DEFAULT_MODEL_PRESETS;
 
+function refreshSettings() {
+  settings = sanitizeSettings(loadJson(SETTINGS_FILE, settings));
+  return settings;
+}
+
+function loadSettingsStrict() {
+  try {
+    return sanitizeSettings(JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8")));
+  } catch (error) {
+    if (error.code === "ENOENT") return sanitizeSettings({});
+    throw error;
+  }
+}
+
 function persistSettings(nextSettings) {
   saveJson(SETTINGS_FILE, nextSettings);
   settings = nextSettings;
+}
+
+function updateSettingsLocked(mutator) {
+  return withFileLock(SETTINGS_LOCK, () => {
+    const next = loadSettingsStrict();
+    mutator(next);
+    if (next.revision === Number.MAX_SAFE_INTEGER) throw new Error("Settings revision limit reached");
+    next.revision = (next.revision || 0) + 1;
+    persistSettings(next);
+    return next;
+  });
 }
 
 function refreshJobs() {
@@ -208,56 +244,80 @@ function refreshJobs() {
   });
 }
 
-function withJobsLock(update) {
+function withFileLock(lockPath, update) {
   // Publish the owner and acquire the lock in one filesystem operation.
-  const candidate = `${JOBS_LOCK}.${INSTANCE_ID}`;
+  const candidate = `${lockPath}.${INSTANCE_ID}`;
   fs.writeFileSync(candidate, INSTANCE_ID);
   const wait = new Int32Array(new SharedArrayBuffer(4));
   const deadline = Date.now() + 5000;
   try {
     while (true) {
       try {
-        fs.linkSync(candidate, JOBS_LOCK);
+        fs.linkSync(candidate, lockPath);
         break;
       } catch (err) {
         if (err.code !== "EEXIST") throw err;
-        const owner = loadLockOwner();
+        const owner = loadLockOwner(lockPath);
         if (owner && !isPidAlive(ownerPid(owner))) {
-          // Only one contender can reclaim this owner's lock at a time.
-          const reclaim = `${JOBS_LOCK}.${owner}.reclaim`;
-          try {
-            const fd = fs.openSync(reclaim, "wx");
-            try {
-              if (loadLockOwner() === owner) fs.rmSync(JOBS_LOCK);
-            } finally {
-              fs.closeSync(fd);
-              fs.rmSync(reclaim);
-            }
-          } catch (reclaimError) {
-            if (reclaimError.code !== "EEXIST") throw reclaimError;
-          }
+          reclaimLock(lockPath, candidate, owner, `${lockPath}.${owner}.reclaim`);
         }
-        if (Date.now() >= deadline) throw new Error("Timed out acquiring jobs.json lock");
+        if (Date.now() >= deadline) throw new Error(`Timed out acquiring ${path.basename(lockPath)}`);
         Atomics.wait(wait, 0, 0, 15);
       }
     }
     try {
       return update();
     } finally {
-      fs.rmSync(JOBS_LOCK);
+      fs.rmSync(lockPath);
     }
   } finally {
     fs.rmSync(candidate);
   }
 }
 
-function loadLockOwner() {
+function loadLockOwner(lockPath) {
   try {
-    const owner = fs.readFileSync(JOBS_LOCK, "utf8");
+    const owner = fs.readFileSync(lockPath, "utf8");
     return /^inst_\d+_[a-f0-9]+$/.test(owner) ? owner : undefined;
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
     return undefined;
+  }
+}
+
+function loadStaleReclaimOwner(reclaimPath) {
+  let owner;
+  try {
+    owner = loadLockOwner(reclaimPath);
+  } catch {
+    // Use the age threshold for unreadable claims as well as legacy empty claims.
+  }
+  if (owner) return isPidAlive(ownerPid(owner)) ? undefined : owner;
+  const stat = fs.statSync(reclaimPath, { throwIfNoEntry: false });
+  if (stat && Date.now() - stat.mtimeMs >= 2000) {
+    return `unreadable:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}`;
+  }
+}
+
+function reclaimLock(lockPath, candidate, owner, reclaimPath, readOwner = loadLockOwner) {
+  try {
+    fs.linkSync(candidate, reclaimPath);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const staleOwner = loadStaleReclaimOwner(reclaimPath);
+    if (staleOwner) {
+      // Serialize removal of an abandoned claim too, so a contender cannot remove its replacement.
+      const key = crypto.createHash("sha256")
+        .update(path.basename(reclaimPath)).update("\0").update(staleOwner).digest("hex");
+      const recoveryPath = path.join(path.dirname(reclaimPath), `${key}.reclaim`);
+      reclaimLock(reclaimPath, candidate, staleOwner, recoveryPath, loadStaleReclaimOwner);
+    }
+    return;
+  }
+  try {
+    if (readOwner(lockPath) === owner) fs.rmSync(lockPath, { force: true });
+  } finally {
+    if (loadLockOwner(reclaimPath) === INSTANCE_ID) fs.rmSync(reclaimPath, { force: true });
   }
 }
 
@@ -283,7 +343,7 @@ function writeCompletionSignal(job) {
 }
 
 function updateJobs(change) {
-  return withJobsLock(() => {
+  return withFileLock(JOBS_LOCK, () => {
     refreshJobs();
     const previousIds = new Set(jobs.map((j) => j.jobId));
     const signals = change();
@@ -735,7 +795,7 @@ class CodexAppServerClient {
         conn,
         "initialize",
         {
-          clientInfo: { name: "codex-overseer", version: "1.4.2" },
+          clientInfo: { name: "codex-overseer", version: "1.5.0" },
           capabilities: {},
         },
         15_000
@@ -1297,8 +1357,7 @@ function threadDeveloperInstructions(job) {
 }
 
 function enforceSandbox(requested) {
-  settings = sanitizeSettings(loadJson(SETTINGS_FILE, settings));
-  const maxAllowed = settings.sandbox;
+  const maxAllowed = refreshSettings().sandbox;
   if (!requested || !Object.hasOwn(SANDBOX_RANK, requested)) {
     return { sandbox: maxAllowed, downgraded: false };
   }
@@ -1442,7 +1501,7 @@ function buildSessionDirectory(allJobs) {
 // Full snapshot for app-only sidebar polling (on-demand git refresh & prompts loading)
 async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, includePrompts = false) {
   refreshJobs();
-  settings = sanitizeSettings(loadJson(SETTINGS_FILE, settings));
+  refreshSettings();
   const allJobs = jobs;
   const sessionJobs = sessionId ? filterJobsByScope("session", sessionId) : [];
   const runningJobs = allJobs.filter((j) => j.status === "running").length;
@@ -1582,7 +1641,7 @@ function trackJob(job, run) {
 
 const server = new McpServer({
   name: "codex-overseer",
-  version: "1.4.3",
+  version: "1.5.0",
 });
 
 server.registerResource(
@@ -1619,6 +1678,7 @@ server.registerTool(
       session_id: SESSION_ID_SCHEMA
         .describe("Current Antigravity Conversation ID so the side pane displays only this session's jobs by default."),
       job_id: z.string().optional().describe("Optional job_id to focus in the monitor UI"),
+      dragon_speak_level: DRAGON_SPEAK_ENUM.optional().describe("Optional one-way Overseer Dragon-Speak level (L0-L3) to persist to settings.json and sync to the sidebar monitor."),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
@@ -1631,11 +1691,24 @@ server.registerTool(
     },
   },
   async (args, extra) => {
-    assertConversationScope(args.session_id, extra);
-    const snap = buildCompactSnapshot(args.job_id, args.session_id, "session");
-    const summary = `Codex 监工面板已刷新 | 默认配置: ${snap.settings.model} (${snap.settings.reasoningEffort}, ${snap.settings.sandbox}) | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})`;
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    if (args.dragon_speak_level !== undefined) {
+      try {
+        updateSettingsLocked((next) => {
+          next.dragonSpeakLevel = args.dragon_speak_level;
+        });
+      } catch (error) {
+        return textResult(`保存设置失败: ${error.message}`, true);
+      }
+    } else {
+      refreshSettings();
+    }
+    const snap = buildCompactSnapshot(args.job_id, sid, "session");
+    const dragonSummary = args.dragon_speak_level !== undefined ? ` | 龙语: ${snap.settings.dragonSpeakLevel}` : "";
+    const summary = `Codex 监工面板已刷新 | 默认配置: ${snap.settings.model} (${snap.settings.reasoningEffort}, ${snap.settings.sandbox}) | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})${dragonSummary}`;
     return {
-      content: [{ type: "text", text: summary }],
+      content: [{ type: "text", text: appendDragonSpeakNote(summary, sid) }],
       structuredContent: snap,
     };
   }
@@ -1679,8 +1752,8 @@ server.registerTool(
     },
   },
   async (args, extra) => {
-    assertConversationScope(args.session_id, extra);
     const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
     const { sandbox: effectiveSandbox, downgraded } = enforceSandbox(args.sandbox);
     const effectiveModel = (args.model || settings.model || DEFAULT_SETTINGS.model).trim();
     const effectiveEffort =
@@ -1726,7 +1799,12 @@ server.registerTool(
       }`
     );
     activeJobs.set(jobId, job);
-    persistJob(job);
+    try {
+      persistJob(job);
+    } catch (error) {
+      activeJobs.delete(jobId);
+      throw error;
+    }
 
     const tracked = trackJob(job, async () => {
       if (args.worktree) await prepareWorktree(job);
@@ -1737,9 +1815,8 @@ server.registerTool(
     const extraNote = downgraded
       ? `注意：请求的 sandbox=${args.sandbox} 超出侧边栏安全锁上限，已强制降级为 ${effectiveSandbox}`
       : "";
-    return {
-      content: [{ type: "text", text: formatJobReplyForModel(job, extraNote) }],
-    };
+    refreshSettings();
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(job, extraNote), sid));
   }
 );
 
@@ -1759,13 +1836,14 @@ server.registerTool(
     },
   },
   async (args, extra) => {
-    assertConversationScope(args.session_id, extra);
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
     let job;
     let rejection = jobNotFound(args.job_id);
     let downgraded = false;
     updateJobs(() => {
-      const target = findScopedJob(args.job_id, args.session_id);
-      if (!target || (target.enableBoard && target.sessionId !== args.session_id)) return;
+      const target = findScopedJob(args.job_id, sid);
+      if (!target || (target.enableBoard && target.sessionId !== sid)) return;
       let message;
       if (!target.threadId) {
         message = `任务 ${args.job_id} 尚无 threadId，无法续接返工。`;
@@ -1804,16 +1882,19 @@ server.registerTool(
       activeJobs.set(job.jobId, job);
       return [];
     });
-    if (!job) return rejection;
+    if (!job) {
+      refreshSettings();
+      rejection.content[0].text = appendDragonSpeakNote(rejection.content[0].text, sid);
+      return rejection;
+    }
 
     const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
     const tracked = trackJob(job, () => upstream.startTurnOnThread(job, args.prompt));
     await waitUpTo(tracked, waitSec);
 
     const extraNote = downgraded ? `注意：该任务的沙箱上限已按侧边栏安全锁降级为 ${job.sandbox}` : "";
-    return {
-      content: [{ type: "text", text: formatJobReplyForModel(job, extraNote) }],
-    };
+    refreshSettings();
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(job, extraNote), sid));
   }
 );
 
@@ -1835,8 +1916,9 @@ server.registerTool(
     },
   },
   async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
     if (!args.job_id) {
-      const sid = extractSessionId(args.session_id, extra);
       refreshJobs();
       const list = sid ? jobs.filter((j) => j.sessionId === sid) : jobs;
       const listText =
@@ -1851,18 +1933,25 @@ server.registerTool(
                   `- ${j.jobId} [${j.status}] ${j.agentName} · ${j.title} (${j.model}/${j.reasoningEffort}, whip=${j.whipCount})`
               )
               .join("\n");
-      return { content: [{ type: "text", text: listText }] };
+      refreshSettings();
+      return textResult(appendDragonSpeakNote(listText, sid));
     }
 
-    const job = findJob(args.job_id, args.session_id);
-    if (!job) return jobNotFound(args.job_id);
+    const job = findJob(args.job_id, sid);
+    if (!job) {
+      refreshSettings();
+      const result = jobNotFound(args.job_id);
+      result.content[0].text = appendDragonSpeakNote(result.content[0].text, sid);
+      return result;
+    }
 
     const runningPromise = activeJobPromises.get(job.jobId);
     if (runningPromise && (args.wait_seconds ?? 0) > 0) {
       await waitUpTo(runningPromise, args.wait_seconds);
     }
 
-    return { content: [{ type: "text", text: formatJobReplyForModel(job) }] };
+    refreshSettings();
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(job), sid));
   }
 );
 
@@ -1880,8 +1969,11 @@ server.registerTool(
       limit: z.number().int().min(1).max(100).optional().describe("Maximum events to return (default 30)."),
     },
   },
-  async ({ job_id, session_id, types, offset = 0, limit = 30 }) => {
-    const job = findJob(job_id, session_id);
+  async (args, extra) => {
+    const { job_id, types, offset = 0, limit = 30 } = args;
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    const job = findJob(job_id, sid);
     if (!job) return jobNotFound(job_id);
     const typeFilter = types ? new Set(types) : null;
     const matches = typeFilter ? job.events.filter((event) => typeFilter.has(event.type)) : job.events;
@@ -1907,8 +1999,10 @@ server.registerTool(
       reason: z.string().optional().describe("Reason for aborting."),
     },
   },
-  async (args) => {
-    const job = findJob(args.job_id, args.session_id);
+  async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    const job = findJob(args.job_id, sid);
     if (!job) return jobNotFound(args.job_id);
     const res = await upstream.interruptJob(job, args.reason || "Cancelled by overseer");
     return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
@@ -1919,6 +2013,18 @@ function textResult(text, isError = false) {
   return { content: [{ type: "text", text }], ...(isError ? { isError } : {}) };
 }
 
+function appendDragonSpeakNote(text, sessionId) {
+  const note = dragonSpeakTracker.formatNote(sessionId, settings.dragonSpeakLevel);
+  return note ? `${text}\n\n${note}` : text;
+}
+
+function withDragonSpeakContent(text, sessionId) {
+  const result = textResult(text);
+  const note = dragonSpeakTracker.formatNote(sessionId, settings.dragonSpeakLevel);
+  if (note) result.content.push({ type: "text", text: note });
+  return result;
+}
+
 server.registerTool("codex_worktree_cleanup", {
   description: "Remove a terminal job's detached Git worktree after integrating its changes.",
   inputSchema: {
@@ -1927,11 +2033,12 @@ server.registerTool("codex_worktree_cleanup", {
     force: z.boolean().optional().describe("Allow Git to discard uncommitted worktree changes."),
   },
 }, async ({ job_id, session_id, force }, extra) => {
-  assertConversationScope(session_id, extra);
+  const sid = extractSessionId(session_id, extra);
+  assertConversationScope(sid, extra);
   let job;
   let rejection = jobNotFound(job_id);
   updateJobs(() => {
-    const target = findScopedJob(job_id, session_id);
+    const target = findScopedJob(job_id, sid);
     if (!target) return;
     if (target.status === "running" || activeJobPromises.has(job_id) ||
         (target.worktreePreparing && isPidAlive(ownerPid(target.ownerInstanceId))) ||
@@ -1973,7 +2080,7 @@ server.registerTool("codex_worktree_cleanup", {
     return textResult((error.stderr?.trim() || error.message).slice(0, 1200), true);
   } finally {
     updateJobs(() => {
-      const target = findScopedJob(job_id, session_id);
+      const target = findScopedJob(job_id, sid);
       if (target?.worktreeCleanupOwner !== INSTANCE_ID) return;
       delete target.worktreeCleanupOwner;
       if (removed) {
@@ -1990,7 +2097,8 @@ server.registerTool("board_read", {
   inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardReadFields },
 }, ({ session_id, since_seq, limit = 30 }, extra) => {
   assertConversationScope(session_id, extra);
-  return textResult(JSON.stringify(readBoard(DATA_DIR, session_id, { sinceSeq: since_seq, limit })));
+  refreshSettings();
+  return withDragonSpeakContent(JSON.stringify(readBoard(DATA_DIR, session_id, { sinceSeq: since_seq, limit })), session_id);
 });
 
 server.registerTool("board_post", {
@@ -2002,8 +2110,9 @@ server.registerTool("board_post", {
   },
 }, ({ session_id, from = "overseer", ...message }, extra) => {
   assertConversationScope(session_id, extra);
+  refreshSettings();
   const { seq } = postBoardMessage(DATA_DIR, session_id, { ...message, from });
-  return textResult(JSON.stringify({ seq }));
+  return withDragonSpeakContent(JSON.stringify({ seq }), session_id);
 });
 
 server.registerTool("board_pin", {
@@ -2099,11 +2208,12 @@ server.registerTool(
   "app_update_settings",
   {
     title: "App Update Settings",
-    description: "Persist user-selected default Codex model, reasoning effort, and sandbox lock.",
+    description: "Persist user-selected Codex defaults and Overseer Dragon-Speak level.",
     inputSchema: {
       model: z.string().min(1).optional(),
       reasoning_effort: EFFORT_SCHEMA.optional(),
       sandbox: SANDBOX_ENUM.optional(),
+      dragon_speak_level: DRAGON_SPEAK_ENUM.optional(),
       max_wait_seconds: z.number().min(5).max(50).optional(),
       selected_job_id: z.string().optional(),
       scope: SCOPE_ENUM.optional(),
@@ -2113,12 +2223,17 @@ server.registerTool(
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
-    const next = sanitizeSettings(loadJson(SETTINGS_FILE, settings));
-    if (args.model) next.model = args.model.trim();
-    if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
-    if (args.sandbox) next.sandbox = args.sandbox;
-    if (args.max_wait_seconds !== undefined) next.maxWaitSeconds = args.max_wait_seconds;
-    persistSettings(next);
+    try {
+      updateSettingsLocked((next) => {
+        if (args.model) next.model = args.model.trim();
+        if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
+        if (args.sandbox) next.sandbox = args.sandbox;
+        if (args.dragon_speak_level !== undefined) next.dragonSpeakLevel = args.dragon_speak_level;
+        if (args.max_wait_seconds !== undefined) next.maxWaitSeconds = args.max_wait_seconds;
+      });
+    } catch (error) {
+      return textResult(`保存设置失败: ${error.message}`, true);
+    }
     const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
     return { content: [{ type: "text", text: "saved" }], structuredContent: snap };
   }

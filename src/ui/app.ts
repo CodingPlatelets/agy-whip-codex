@@ -1,12 +1,16 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 
+type DragonSpeakLevel = "L0" | "L1" | "L2" | "L3";
+
 interface Settings {
   model: string;
   reasoningEffort: string;
   sandbox: string;
   approvalPolicy: string;
   maxWaitSeconds: number;
+  dragonSpeakLevel: DragonSpeakLevel;
+  revision?: number;
 }
 
 interface ModelPreset {
@@ -113,7 +117,7 @@ const BOARD_TYPES = new Set<BoardMessageType>(["note", "contract", "question", "
 const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。";
 const UNBOUND_BOARD_NOTICE = "可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。";
 
-const app = new App({ name: "codex-overseer-monitor", version: "1.4.2" }, {});
+const app = new App({ name: "codex-overseer-monitor", version: "1.5.0" }, {});
 
 let currentSnapshot: Snapshot | null = null;
 let boundSessionId: string | null = null;
@@ -130,6 +134,8 @@ let promptScrollTop = 0;
 let settingsCollapsed = false;
 let settingsRevision = 0;
 let savedRevision = 0;
+let confirmedSettingsRevision = -1;
+let dragonMutationInFlight: DragonSpeakLevel | null = null;
 let viewSeq = 0;
 let fetchingSeq = 0;
 let scopePending = true;
@@ -184,6 +190,8 @@ const el = {
   sandboxSeg: document.getElementById("sandbox-seg")!,
   btnSaveSettings: document.getElementById("btn-save-settings") as HTMLButtonElement,
   saveToast: document.getElementById("save-toast")!,
+  dragonSeg: document.getElementById("dragon-seg")!,
+  dragonStatus: document.getElementById("dragon-status")!,
   scopePills: document.getElementById("scope-pills")!,
   btnClearHistory: document.getElementById("btn-clear-history") as HTMLButtonElement,
   jobsList: document.getElementById("jobs-list")!,
@@ -212,7 +220,9 @@ let draftSettings: Settings = {
   sandbox: "workspace-write",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
+  dragonSpeakLevel: "L0",
 };
+const dragonButtons = el.dragonSeg.querySelectorAll<HTMLButtonElement>("button");
 
 function isSettingsDirty(): boolean {
   return settingsRevision !== savedRevision;
@@ -336,6 +346,28 @@ function syncSettingsUi() {
     b.classList.toggle("active", active);
     b.setAttribute("aria-pressed", String(active));
   });
+}
+
+function parseDragonSpeakLevel(value: unknown): DragonSpeakLevel {
+  return value === "L0" || value === "L1" || value === "L2" || value === "L3" ? value : "L0";
+}
+
+function applyDragonSpeakSettings(settings: Settings) {
+  const revision = settings.revision ?? 0;
+  if (!dragonMutationInFlight && revision >= confirmedSettingsRevision) {
+    confirmedSettingsRevision = revision;
+    draftSettings.dragonSpeakLevel = parseDragonSpeakLevel(settings.dragonSpeakLevel);
+  }
+}
+
+function syncDragonSpeakUi() {
+  const level = dragonMutationInFlight ?? draftSettings.dragonSpeakLevel;
+  for (const button of dragonButtons) {
+    const active = button.dataset.dragonLevel === level;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.setAttribute("aria-disabled", String(dragonMutationInFlight !== null));
+  }
 }
 
 function updateScopeUi(counts?: { session: number; all: number }) {
@@ -505,13 +537,15 @@ function renderSnapshot(snap: Snapshot) {
     el.engineError.textContent = "";
   }
 
+  applyDragonSpeakSettings(snap.settings);
   if (!isSettingsDirty()) {
-    draftSettings = { ...snap.settings };
+    draftSettings = { ...snap.settings, dragonSpeakLevel: draftSettings.dragonSpeakLevel };
     syncSettingsUi();
   } else {
     renderModelChips();
     renderEffortButtons();
   }
+  syncDragonSpeakUi();
 
   updateScopeUi(snap.counts);
   updateClearHistoryButton();
@@ -955,6 +989,35 @@ el.sandboxSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
   });
 });
 
+for (const button of dragonButtons) {
+  button.addEventListener("click", async () => {
+    const level = parseDragonSpeakLevel(button.dataset.dragonLevel);
+    if (dragonMutationInFlight || level === draftSettings.dragonSpeakLevel) return;
+
+    dragonMutationInFlight = level;
+    syncDragonSpeakUi();
+    el.dragonStatus.textContent = "保存中...";
+    el.dragonStatus.classList.remove("err");
+    let savedSettings: Settings | undefined;
+    try {
+      await mutateSnapshot("app_update_settings", {
+        ...scopeArgs(),
+        dragon_speak_level: level,
+        ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
+      }, (result) => {
+        if (!result.isError) savedSettings = result.structuredContent?.settings;
+      });
+    } catch {
+      // A rejected save leaves the last confirmed level in the draft.
+    } finally {
+      dragonMutationInFlight = null;
+      if (savedSettings) applyDragonSpeakSettings(savedSettings);
+      syncDragonSpeakUi();
+      showToast(el.dragonStatus, savedSettings ? "已保存" : "保存失败", !savedSettings);
+    }
+  });
+}
+
 el.btnSaveSettings.addEventListener("click", async () => {
   const model = el.inputModel.value.trim();
   if (!model) {
@@ -1149,7 +1212,9 @@ app.ontoolresult = (result) => {
   if (bindsSession) {
     resetSessionBinding(sid, sc.selectedJob?.jobId);
   }
-  // Host tool results are unsolicited. Fetch the current view instead of rendering their payload.
+  applyDragonSpeakSettings(sc.settings);
+  syncDragonSpeakUi();
+  // Fetch job and board details for the current view.
   if (initialized && (!pendingMutations || bindsSession)) void fetchSnapshot(false);
 };
 

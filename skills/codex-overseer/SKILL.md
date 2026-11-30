@@ -5,14 +5,14 @@ description: >-
   testing, or read-only code review tasks to the official OpenAI Codex CLI via
   this plugin's MCP proxy and sidebar monitor. Trigger ONLY when the user
   explicitly asks to use Codex, delegate/assign work to Codex, whip/follow up
-  on a Codex job, or open the Codex monitor panel.
+  on a Codex job, open the Codex monitor panel, or change Overseer Dragon-Speak.
 ---
 
 # Codex Overseer Workflow
 
 Use this skill only when the user explicitly asks to delegate work to Codex,
-follow up on an existing Codex task, run a Codex-assisted review, or open the
-Codex monitor panel.
+follow up on an existing Codex task, run a Codex-assisted review, open the
+Codex monitor panel, or change Overseer Dragon-Speak.
 
 Use this plugin's mounted MCP tools by the tool names below. Antigravity
 automatically namespaces the server using the plugin's install directory name,
@@ -26,8 +26,8 @@ pane.
 ## Mounted MCP Tools
 
 - Pass `session_id` from the current Antigravity `Conversation ID` in `<user_information>` when opening the monitor, dispatching, listing jobs, or looking up an individual job. This scopes the monitor and job lookups to the current conversation.
-- `open_codex_monitor`: Opens or refreshes the sidebar monitor panel (`Codex 监工`) bound to `session_id`.
-  - For the first Codex task in a conversation, or whenever the user requests live monitoring, call `open_codex_monitor(session_id=<Conversation ID>)` alongside or immediately after `codex_dispatch` to bind the side pane. If the task is already running, call it immediately with the same Conversation ID.
+- `open_codex_monitor` opens or refreshes the sidebar monitor (`Codex 监工`) bound to `session_id` and accepts optional `dragon_speak_level: "L0" | "L1" | "L2" | "L3"`.
+  - Call `open_codex_monitor(session_id=<Conversation ID>)` before composing the first `codex_dispatch` prompt in a conversation. This binds the side pane and reads the current `dragon_speak` level. If the user requests live monitoring for a running job, call it with the same Conversation ID.
 - `codex_dispatch`: Starts a new Codex thread and turn. Along with `prompt` and `session_id`, accepts `title`, `cwd`, `sandbox`, `model`, `reasoning_effort`, `developer_instructions`, `wait_seconds`, `agent_name`, `worktree`, and `enable_board`.
   - Omit `model` and `reasoning_effort` unless the user asks for a one-off override.
   - Pass `sandbox: "read-only"` for research or Code Review requests.
@@ -37,6 +37,14 @@ pane.
 - `codex_abort`: Sends a native `turn/interrupt` signal to stop a running job.
 - `codex_worktree_cleanup(job_id, session_id, force?)` removes a terminal job's detached worktree. Use `force` only when the user has authorized discarding any remaining changes.
 - `board_pin(session_id, key, title, content)` publishes a shared contract. `board_read(session_id, since_seq?, limit?)` reads it and the message feed. `board_post(session_id, body, type?, to?, from?)` posts a message. `board_clear(session_id)` removes that conversation's pins and messages. Every board call requires the current Conversation ID.
+
+## Overseer Dragon-Speak (Optional L0–L3)
+
+- When the user explicitly asks in chat to enable, change, or turn off Dragon-Speak (e.g., "把龙语调到 L2" or "关回 L0"), call `open_codex_monitor(session_id=<Conversation ID>, dragon_speak_level=<level>)` to save the level and sync the sidebar pill immediately.
+- Follow `[dragon_speak: L1]`, `[dragon_speak: L2]`, or `[dragon_speak: L3]` appended by the Overseer server only when writing Overseer → Codex `codex_dispatch.prompt`, `codex_whip.prompt`, or `board_post.body`.
+- Apply the level to openings, intent, review judgments, and rework feedback. Keep user-facing main chat in its usual tone.
+- Keep file paths, identifiers, commands, constraints, and acceptance criteria precise. Write code, comments, docs, commit messages, and `developer_instructions` in ordinary engineering language.
+- A keepalive reuses that level's existing directive. On `[dragon_speak: L0]` or when the note is absent, immediately use plain, direct engineering prose.
 
 ## Parallel Delegation
 

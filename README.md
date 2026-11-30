@@ -46,6 +46,7 @@
 - **上下文隔离 + 按需查轨迹**：Codex 内部几十次工具调用默认不会倒灌进主对话上下文；需要排查黑箱过程时，主 Agent 可按需调用 `codex_trace` 分页抽查命令、退出码与补丁记录。
 - **并行多开 + Git Worktree 隔离**：支持同时派发多个不同角色的 Codex 并行干活，写代码任务可开启 `worktree: true` 自动分配独立 detached git worktree 避免互相踩踏，验收合并后再清理。
 - **按会话划分的「协作黑板」Tab**：每个 Antigravity 对话拥有单独的黑板文件，子代理的 `board-mcp.mjs` 工具按启动时传入的 `session_id` 和角色名读写。黑板支持置顶契约、多 Agent 异步留言以及在侧边栏直接留言。
+- **单向监工「龙语」小开关（L0–L3 彩蛋）**：侧边栏最底部藏了一个不显眼的 `L0 / L1 / L2 / L3` 胶囊开关（默认 `L0` 关闭，零额外 Token），也支持直接在聊天里口头让主 Agent 切档（如「把龙语调到 L2 / 关回 L0」）并同步落盘与点亮侧边栏。开启后仅作用于 **主控 Agent 发给 Codex 的派活指令、抽鞭子返工与协作黑板留言**——想围观“用比 GPT 还纯血的防御性法务龙语给 Codex 派活”时点开侧边栏即可，主聊天窗始终保持正常人话，且绝不污染代码、注释与硬技术规格。语料灵感改编自开源项目 [gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon-speak)（MIT License）。
 
 ---
 
@@ -102,12 +103,15 @@ npm run build:ui
   > 「这次用 `xhigh` 强度让 codex 排查一下这个并发问题」
 - **并行多开 + 黑板协同（赠品玩法）**：
   > 「并行派两个 codex 分别负责后端接口和前端页面，先在黑板置顶接口契约，开 worktree 各自开发」
+- **口头热切监工龙语档位（L0–L3 彩蛋）**：
+  > 「把龙语调到 L2，让 codex 只读 review 一下刚才的改动」 / 「把龙语关回 L0」
 
 在侧边栏面板中，你还可以：
 
 - 调整默认子代理模型、思考强度与沙箱上限（保存后下一单立即生效，连上引擎后自动拉取你当前 Codex 账号真实可用的模型目录）；
 - 点开任意任务切换查看 **实时事件 / 派活指令 / Codex 回复 / Git Diff**；
-- 在任务底部直接输入批注，点 **「发回对话抽鞭子」** 让主 Agent 接着原线程要求 Codex 返工。
+- 在任务底部直接输入批注，点 **「发回对话抽鞭子」** 让主 Agent 接着原线程要求 Codex 返工；
+- 在侧边栏最底部一键切换 **「龙语 L0 / L1 / L2 / L3」** 迷你胶囊（默认 `L0` 关闭），随时围观或关闭单向龙语整活。
 
 ---
 
@@ -126,6 +130,7 @@ npm run build:ui
 ├── src/
 │   ├── server.mjs                # MCP Proxy（对接官方 codex app-server、异步信号、worktree、会话隔离）
 │   ├── board-store.mjs           # 多进程并发安全的会话级黑板存储
+│   ├── dragon-speak.mjs          # 单向监工龙语（L0–L3）按档裁剪与会话级增量去重
 │   └── ui/
 │       ├── index.html            # 浅色去线留白侧边栏模板
 │       └── app.ts                # MCP App 前端交互与实时监控逻辑
@@ -135,7 +140,9 @@ npm run build:ui
 │   └── wait-job.mjs              # 基于 fs.watch 的单/多任务事件触发等待器
 └── skills/
     └── codex-overseer/
-        └── SKILL.md              # 按需加载的监工抽鞭子 SOP
+        ├── SKILL.md              # 按需加载的监工抽鞭子 SOP
+        └── references/
+            └── dragon-speak-corpus.md  # 按需读取的龙语语感校准语料（MIT 署名）
 ```
 
 ---
@@ -147,6 +154,7 @@ npm run build:ui
 
 ---
 
-## License
+## 致谢与 License
 
-本项目采用 [MIT License](./LICENSE) 开源。
+- 本插件内置的单向监工「龙语」档位规则与语感校准语料（`skills/codex-overseer/references/dragon-speak-corpus.md`）引用并改编自开源 Skill 项目 **[gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon-speak)**（Copyright (c) 2026 silisle，MIT License）。
+- 本项目采用 [MIT License](./LICENSE) 开源。
