@@ -1582,7 +1582,7 @@ function trackJob(job, run) {
 
 const server = new McpServer({
   name: "codex-overseer",
-  version: "1.4.2",
+  version: "1.4.3",
 });
 
 server.registerResource(
@@ -1677,9 +1677,6 @@ server.registerTool(
         .optional()
         .describe("Max seconds to wait synchronously before returning an async running handle (default 25)."),
     },
-    _meta: {
-      ui: { resourceUri: APP_URI },
-    },
   },
   async (args, extra) => {
     assertConversationScope(args.session_id, extra);
@@ -1737,13 +1734,11 @@ server.registerTool(
     });
     await waitUpTo(tracked, waitSec);
 
-    const snap = buildCompactSnapshot(jobId, sid, undefined, args.session_id ?? null);
     const extraNote = downgraded
       ? `注意：请求的 sandbox=${args.sandbox} 超出侧边栏安全锁上限，已强制降级为 ${effectiveSandbox}`
       : "";
     return {
       content: [{ type: "text", text: formatJobReplyForModel(job, extraNote) }],
-      structuredContent: snap,
     };
   }
 );
@@ -1761,9 +1756,6 @@ server.registerTool(
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
-    },
-    _meta: {
-      ui: { resourceUri: APP_URI },
     },
   },
   async (args, extra) => {
@@ -1818,11 +1810,9 @@ server.registerTool(
     const tracked = trackJob(job, () => upstream.startTurnOnThread(job, args.prompt));
     await waitUpTo(tracked, waitSec);
 
-    const snap = buildCompactSnapshot(job.jobId, job.sessionId, undefined, args.session_id ?? null);
     const extraNote = downgraded ? `注意：该任务的沙箱上限已按侧边栏安全锁降级为 ${job.sandbox}` : "";
     return {
       content: [{ type: "text", text: formatJobReplyForModel(job, extraNote) }],
-      structuredContent: snap,
     };
   }
 );
