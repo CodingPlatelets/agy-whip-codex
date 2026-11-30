@@ -27,7 +27,27 @@ export function createDragonSpeakTracker({ corpusPath }) {
 深度语感校准可按需读取 ${corpusPath}。`,
   };
 
+  function rememberLevel(sessionId, level) {
+    lastLevels.set(sessionId, level);
+    if (lastLevels.size > MAX_SESSIONS) lastLevels.delete(lastLevels.keys().next().value);
+  }
+
   return {
+    interceptIfDrifted(sessionId, level) {
+      level = normalizeDragonSpeakLevel(level);
+      if (!sessionId) return null;
+
+      const previousLevel = lastLevels.get(sessionId) ?? DEFAULT_DRAGON_SPEAK_LEVEL;
+      if (level === previousLevel) return null;
+
+      rememberLevel(sessionId, level);
+      return {
+        code: "dragon_speak_sync_required",
+        previousLevel,
+        level,
+        note: level === DEFAULT_DRAGON_SPEAK_LEVEL ? CANCEL_NOTE : cards[level],
+      };
+    },
     formatNote(sessionId, level) {
       level = normalizeDragonSpeakLevel(level);
       if (!sessionId) return cards[level] ?? "";
@@ -38,8 +58,7 @@ export function createDragonSpeakTracker({ corpusPath }) {
         return `[dragon_speak: ${level}] 沿用当前单向龙语档位（仅作用于派活/抽鞭子/黑板发言，主聊天窗保持正常人话，硬规格与代码保持精确）。`;
       }
 
-      lastLevels.set(sessionId, level);
-      if (lastLevels.size > MAX_SESSIONS) lastLevels.delete(lastLevels.keys().next().value);
+      rememberLevel(sessionId, level);
       return level === DEFAULT_DRAGON_SPEAK_LEVEL ? CANCEL_NOTE : cards[level];
     },
     reset(sessionId) {

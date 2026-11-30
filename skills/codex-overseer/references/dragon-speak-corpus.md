@@ -70,3 +70,33 @@ Adapted from [gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon
 - **词义拆层**。「快」可以指首次返回耗时，也可以指十次调用的总耗时。现有计时只能说明第一项。
 - **双边回撤**。单次失败不足以证明该步骤无法复用。当然，这也不代表可以忽略失败，仍需用相同输入重跑确认。
 - **司法注脚与递归自补**。现有样本支持「暂定通过」。这里的「暂定」仅描述该轮审查记录落笔时的结论。至于本句是否也算一轮审查，现有记录只能确认它被写下了。
+
+---
+
+## Upstream License Notice (MIT)
+
+Adapted from [gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon-speak):
+
+```text
+MIT License
+
+Copyright (c) 2026 silisle
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

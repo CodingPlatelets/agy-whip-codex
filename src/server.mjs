@@ -1755,6 +1755,9 @@ server.registerTool(
     const sid = extractSessionId(args.session_id, extra);
     assertConversationScope(sid, extra);
     const { sandbox: effectiveSandbox, downgraded } = enforceSandbox(args.sandbox);
+    const drift = dragonSpeakTracker.interceptIfDrifted(sid, settings.dragonSpeakLevel);
+    if (drift) return formatDispatchSyncGate(drift, "codex_dispatch");
+
     const effectiveModel = (args.model || settings.model || DEFAULT_SETTINGS.model).trim();
     const effectiveEffort =
       args.reasoning_effort || settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort;
@@ -1838,6 +1841,10 @@ server.registerTool(
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
     assertConversationScope(sid, extra);
+    refreshSettings();
+    const drift = dragonSpeakTracker.interceptIfDrifted(sid, settings.dragonSpeakLevel);
+    if (drift) return formatDispatchSyncGate(drift, "codex_whip");
+
     let job;
     let rejection = jobNotFound(args.job_id);
     let downgraded = false;
@@ -2013,6 +2020,29 @@ function textResult(text, isError = false) {
   return { content: [{ type: "text", text }], ...(isError ? { isError } : {}) };
 }
 
+function formatDispatchSyncGate(drift, toolName) {
+  return textResult(
+    `${drift.code}: The sidebar Dragon-Speak level changed from ${drift.previousLevel} to ${drift.level}. ` +
+    `${toolName} was NOT executed. No job or turn was created. ` +
+    `Rewrite the prompt using the directive below and retry once in the same turn.\n\n${drift.note}`
+  );
+}
+
+function formatBoardSyncGate(drift) {
+  const result = textResult(JSON.stringify({
+    code: drift.code,
+    previous_level: drift.previousLevel,
+    level: drift.level,
+    posted: false,
+  }));
+  result.content.push({
+    type: "text",
+    text: `The sidebar Dragon-Speak level changed from ${drift.previousLevel} to ${drift.level}. ` +
+      `The message was NOT posted. Rewrite body using the directive below and retry once in the same turn.\n\n${drift.note}`,
+  });
+  return result;
+}
+
 function appendDragonSpeakNote(text, sessionId) {
   const note = dragonSpeakTracker.formatNote(sessionId, settings.dragonSpeakLevel);
   return note ? `${text}\n\n${note}` : text;
@@ -2111,6 +2141,9 @@ server.registerTool("board_post", {
 }, ({ session_id, from = "overseer", ...message }, extra) => {
   assertConversationScope(session_id, extra);
   refreshSettings();
+  const drift = dragonSpeakTracker.interceptIfDrifted(session_id, settings.dragonSpeakLevel);
+  if (drift) return formatBoardSyncGate(drift);
+
   const { seq } = postBoardMessage(DATA_DIR, session_id, { ...message, from });
   return withDragonSpeakContent(JSON.stringify({ seq }), session_id);
 });

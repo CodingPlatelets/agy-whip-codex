@@ -60,11 +60,24 @@
 
 ---
 
-## 快速安装（3 步上手）
+## 快速安装
+
+### 方式一：直接下载 Release 开箱即用包（推荐，免 `npm` 构建）
+
+前往 [GitHub Releases](https://github.com/kingrichsound/agy-whip-codex/releases/latest) 下载对应压缩包（已预编译 `dist/monitor.html` 并附带纯 JS 运行时依赖，Windows / macOS / Linux 全平台通用），直接解压到 `~/.gemini/config/plugins/` 下即可（解压后应为 `~/.gemini/config/plugins/agy-whip-codex/plugin.json`）：
+
+- **Windows**：下载 `agy-whip-codex-v*.zip`，解压到 `%USERPROFILE%\.gemini\config\plugins\`；
+- **macOS / Linux**：下载 `agy-whip-codex-v*.tar.gz`，执行：
+  ```bash
+  mkdir -p "$HOME/.gemini/config/plugins"
+  tar -xzf agy-whip-codex-v*.tar.gz -C "$HOME/.gemini/config/plugins"
+  ```
+
+### 方式二：Git 源码克隆（3 步手动构建）
 
 把仓库克隆到 `~/.gemini/config/plugins/` 下，文件夹名随你取，比如 `agy-whip-codex`、`codex-overseer` 或 `codex-whip`。下面用 `agy-whip-codex` 举例，想改名就换掉第一行路径末尾的文件夹名。Antigravity 会按安装目录名自动分配 MCP 命名空间，主 Agent 按 `open_codex_monitor`、`codex_dispatch`、`codex_whip` 等工具名就能找到它们。
 
-### Windows (PowerShell)
+#### Windows (PowerShell)
 
 ```powershell
 $pluginDir = Join-Path $HOME '.gemini\config\plugins\agy-whip-codex'
@@ -74,7 +87,7 @@ npm.cmd ci --no-audit --no-fund
 npm.cmd run build:ui
 ```
 
-### macOS / Linux
+#### macOS / Linux
 
 ```bash
 plugin_dir="$HOME/.gemini/config/plugins/agy-whip-codex"
