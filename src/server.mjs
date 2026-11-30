@@ -2268,9 +2268,38 @@ server.registerTool(
       return textResult(`保存设置失败: ${error.message}`, true);
     }
     const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    if (args.dragon_speak_level !== undefined) {
+      snap.dragonSpeakContextText = dragonSpeakTracker.getContextText(snap.settings.dragonSpeakLevel);
+    }
     return { content: [{ type: "text", text: "saved" }], structuredContent: snap };
   }
 );
+
+server.registerTool("app_ack_dragon_context", {
+  description: "Acknowledge Dragon-Speak context attached by the app.",
+  inputSchema: { session_id: SESSION_ID_SCHEMA, level: DRAGON_SPEAK_ENUM, revision: z.number().int().min(0).optional() },
+  _meta: APP_ONLY_META,
+}, (args, extra) => {
+  const hostSid = extractSessionId(undefined, extra);
+  assertConversationScope(args.session_id, extra);
+  const targetSid = hostSid ?? args.session_id;
+  const current = refreshSettings();
+  const isFresh = current.dragonSpeakLevel === args.level &&
+    (args.revision === undefined || current.revision === args.revision);
+  if (isFresh && targetSid) {
+    dragonSpeakTracker.markSynced(targetSid, args.level);
+  }
+  return {
+    content: [{ type: "text", text: isFresh ? "ok" : "stale" }],
+    structuredContent: {
+      synced: Boolean(isFresh && targetSid),
+      stale: !isFresh,
+      level: current.dragonSpeakLevel,
+      revision: current.revision,
+      contextText: !isFresh ? dragonSpeakTracker.getContextText(current.dragonSpeakLevel) : undefined,
+    },
+  };
+});
 
 server.registerTool(
   "app_control_engine",

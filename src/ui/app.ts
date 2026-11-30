@@ -13,6 +13,15 @@ interface Settings {
   revision?: number;
 }
 
+type DragonSpeakSettings = Pick<Settings, "dragonSpeakLevel" | "revision">;
+
+interface DragonContextAck {
+  stale: boolean;
+  level: DragonSpeakLevel;
+  revision: number;
+  contextText?: string;
+}
+
 interface ModelPreset {
   id: string;
   displayName: string;
@@ -103,6 +112,7 @@ interface Snapshot {
   };
   models?: ModelPreset[];
   settings: Settings;
+  dragonSpeakContextText?: string;
   jobs: JobSummary[];
   sessions: SessionSummary[];
   selectedJob?: JobDetail | null;
@@ -121,6 +131,8 @@ const app = new App({ name: "codex-overseer-monitor", version: "1.5.0" }, {});
 
 let currentSnapshot: Snapshot | null = null;
 let boundSessionId: string | null = null;
+let hostSessionId: string | null = null;
+let hostSessionChangeCount = 0;
 let requestedSessionId: string | null = null;
 let sessionDirectory: SessionSummary[] = [];
 let renderedSessionOptions = "";
@@ -136,6 +148,7 @@ let settingsRevision = 0;
 let savedRevision = 0;
 let confirmedSettingsRevision = -1;
 let dragonMutationInFlight: DragonSpeakLevel | null = null;
+let attachedPillLevel: DragonSpeakLevel | null = null;
 let viewSeq = 0;
 let fetchingSeq = 0;
 let scopePending = true;
@@ -143,6 +156,7 @@ let pendingMutations = 0;
 let clearingHistory = false;
 let pollTimer: number | null = null;
 let canSendMessage = false;
+let canUpdateModelContext = false;
 let initialized = false;
 let activeView: "jobs" | "board" = "jobs";
 let boardMutation: symbol | null = null;
@@ -352,9 +366,9 @@ function parseDragonSpeakLevel(value: unknown): DragonSpeakLevel {
   return value === "L0" || value === "L1" || value === "L2" || value === "L3" ? value : "L0";
 }
 
-function applyDragonSpeakSettings(settings: Settings) {
+function applyDragonSpeakSettings(settings: DragonSpeakSettings) {
   const revision = settings.revision ?? 0;
-  if (!dragonMutationInFlight && revision >= confirmedSettingsRevision) {
+  if (revision >= confirmedSettingsRevision) {
     confirmedSettingsRevision = revision;
     draftSettings.dragonSpeakLevel = parseDragonSpeakLevel(settings.dragonSpeakLevel);
   }
@@ -787,6 +801,12 @@ function resetScopeView() {
   updateScopeUi();
 }
 
+function setHostSessionId(sessionId: string) {
+  if (hostSessionId === sessionId) return;
+  hostSessionId = sessionId;
+  hostSessionChangeCount += 1;
+}
+
 function resetSessionBinding(sessionId: string | null, jobId: string | null = null, scope: "session" | "all" = "session") {
   beginViewRequest();
   boundSessionId = sessionId;
@@ -883,6 +903,7 @@ async function fetchSnapshot(refreshGit = false) {
     // An unbound request can resolve to a session when the host supplies conversation metadata.
     if (!boundSessionId && snap.activeSessionId &&
         (!requestedSessionId || snap.activeSessionId === requestedSessionId)) {
+      setHostSessionId(snap.activeSessionId);
       resetSessionBinding(snap.activeSessionId);
       void fetchSnapshot(false);
       return;
@@ -992,28 +1013,109 @@ el.sandboxSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
 for (const button of dragonButtons) {
   button.addEventListener("click", async () => {
     const level = parseDragonSpeakLevel(button.dataset.dragonLevel);
-    if (dragonMutationInFlight || level === draftSettings.dragonSpeakLevel) return;
+    const retryClear = level === "L0" && draftSettings.dragonSpeakLevel === "L0" &&
+      attachedPillLevel !== null && attachedPillLevel !== "L0";
+    if (dragonMutationInFlight || (level === draftSettings.dragonSpeakLevel && !retryClear)) return;
 
+    const hostSessionChangesBeforeSave = hostSessionChangeCount;
     dragonMutationInFlight = level;
     syncDragonSpeakUi();
-    el.dragonStatus.textContent = "保存中...";
+    el.dragonStatus.textContent = retryClear ? "清除中..." : "保存中...";
     el.dragonStatus.classList.remove("err");
-    let savedSettings: Settings | undefined;
+    let savedSettings: DragonSpeakSettings | undefined;
+    let contextText: string | undefined;
+    let pillClearFailed = false;
+
+    async function clearStalePill() {
+      if (!attachedPillLevel || attachedPillLevel === "L0") return;
+      try {
+        await app.updateModelContext({ content: [] });
+        attachedPillLevel = null;
+      } catch {
+        pillClearFailed = true;
+      }
+    }
+
+    async function attachPill(settings: DragonSpeakSettings, text?: string) {
+      const revision = settings.revision ?? 0;
+      if (revision < confirmedSettingsRevision) {
+        if (draftSettings.dragonSpeakLevel === "L0") await clearStalePill();
+        return false;
+      }
+      const sessionBeforeAttach = hostSessionId;
+      try {
+        await app.updateModelContext({ content: text ? [{ type: "text", text }] : [] });
+        attachedPillLevel = text ? settings.dragonSpeakLevel : null;
+      } catch {
+        if (settings.dragonSpeakLevel === "L0") await clearStalePill();
+        return false;
+      }
+
+      if (revision < confirmedSettingsRevision) {
+        if (draftSettings.dragonSpeakLevel === "L0") await clearStalePill();
+        return false;
+      }
+      return { settings, sessionBeforeAttach };
+    }
+
+    async function acknowledgePill(
+      { dragonSpeakLevel, revision }: DragonSpeakSettings,
+      sessionBeforeAttach: string | null,
+    ) {
+      if (hostSessionChangeCount !== hostSessionChangesBeforeSave || hostSessionId !== sessionBeforeAttach) return;
+      const result = await app.callServerTool({
+        name: "app_ack_dragon_context",
+        arguments: {
+          ...(hostSessionId ? { session_id: hostSessionId } : {}),
+          level: dragonSpeakLevel,
+          ...(revision !== undefined ? { revision } : {}),
+        },
+      });
+      return result?.structuredContent as DragonContextAck | undefined;
+    }
+
+    async function reconcilePill(ack: DragonContextAck | undefined) {
+      if (!ack?.stale) return;
+      const settings = { dragonSpeakLevel: ack.level, revision: ack.revision };
+      savedSettings = settings;
+      return attachPill(settings, ack.contextText);
+    }
+
     try {
+      if (retryClear) {
+        await clearStalePill();
+        return;
+      }
+
       await mutateSnapshot("app_update_settings", {
         ...scopeArgs(),
         dragon_speak_level: level,
         ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
       }, (result) => {
-        if (!result.isError) savedSettings = result.structuredContent?.settings;
+        if (!result.isError) {
+          savedSettings = result.structuredContent?.settings;
+          contextText = result.structuredContent?.dragonSpeakContextText;
+        }
       });
+
+      if (!savedSettings || !canUpdateModelContext || !contextText) return;
+      const attachment = await attachPill(savedSettings, contextText);
+      if (!attachment) return;
+
+      const reconciled = await reconcilePill(await acknowledgePill(attachment.settings, attachment.sessionBeforeAttach));
+      if (reconciled && reconciled.sessionBeforeAttach) {
+        await reconcilePill(await acknowledgePill(reconciled.settings, reconciled.sessionBeforeAttach));
+      }
     } catch {
-      // A rejected save leaves the last confirmed level in the draft.
+      // A failed acknowledgment leaves synchronization to the drift gate.
     } finally {
       dragonMutationInFlight = null;
       if (savedSettings) applyDragonSpeakSettings(savedSettings);
       syncDragonSpeakUi();
-      showToast(el.dragonStatus, savedSettings ? "已保存" : "保存失败", !savedSettings);
+      const status = pillClearFailed ? "已保存，请关闭旧药丸"
+        : retryClear ? "已清除旧药丸"
+        : savedSettings ? "已保存" : "保存失败";
+      showToast(el.dragonStatus, status, pillClearFailed || (!retryClear && !savedSettings));
     }
   });
 }
@@ -1194,6 +1296,7 @@ el.btnSendWhip.addEventListener("click", async () => {
 app.ontoolinput = ({ arguments: args }) => {
   const sid = typeof args?.session_id === "string" && args.session_id.trim() ? args.session_id : null;
   requestedSessionId = sid;
+  if (sid) setHostSessionId(sid);
   if (sid && sid !== boundSessionId) {
     resetSessionBinding(null);
   }
@@ -1208,6 +1311,7 @@ app.ontoolresult = (result) => {
 
   const sid = sc.activeSessionId;
   if (requestedSessionId && sid !== requestedSessionId) return;
+  if (sid) setHostSessionId(sid);
   const bindsSession = sid && sid !== boundSessionId;
   if (bindsSession) {
     resetSessionBinding(sid, sc.selectedJob?.jobId);
@@ -1222,6 +1326,7 @@ async function init() {
   await app.connect();
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   canSendMessage = Boolean(caps && (caps.message || caps.sendMessage));
+  canUpdateModelContext = Boolean(caps && caps.updateModelContext);
   updateActiveTab();
   renderSessionPicker();
   renderBoard(currentSnapshot);

@@ -33,6 +33,14 @@ export function createDragonSpeakTracker({ corpusPath }) {
   }
 
   return {
+    getContextText(level) {
+      level = normalizeDragonSpeakLevel(level);
+      return level === DEFAULT_DRAGON_SPEAK_LEVEL ? CANCEL_NOTE : cards[level];
+    },
+    markSynced(sessionId, level) {
+      if (!sessionId) return;
+      rememberLevel(sessionId, normalizeDragonSpeakLevel(level));
+    },
     interceptIfDrifted(sessionId, level) {
       level = normalizeDragonSpeakLevel(level);
       if (!sessionId) return null;
