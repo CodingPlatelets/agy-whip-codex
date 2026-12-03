@@ -1,4 +1,4 @@
-import { App } from "@modelcontextprotocol/ext-apps";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 
 type DragonSpeakLevel = "L0" | "L1" | "L2" | "L3";
@@ -128,6 +128,37 @@ const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上
 const UNBOUND_BOARD_NOTICE = "可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。";
 
 const app = new App({ name: "codex-overseer-monitor", version: "1.5.0" }, {});
+
+let currentHostTheme: "light" | "dark" | null = null;
+const appliedHostStyleKeys = new Set<string>();
+
+function clearHostStyleVariables() {
+  for (const key of appliedHostStyleKeys) {
+    document.documentElement.style.removeProperty(key);
+  }
+  appliedHostStyleKeys.clear();
+}
+
+function applyHostTheme(ctx?: {
+  theme?: "light" | "dark";
+  styles?: { variables?: Record<string, string | undefined> };
+} | null) {
+  const nextTheme = ctx?.theme === "light" || ctx?.theme === "dark" ? ctx.theme : null;
+  if (nextTheme) {
+    if (nextTheme !== currentHostTheme) {
+      clearHostStyleVariables();
+    }
+    currentHostTheme = nextTheme;
+    applyDocumentTheme(nextTheme);
+  }
+  const vars = ctx?.styles?.variables;
+  if (vars && typeof vars === "object") {
+    applyHostStyleVariables(vars);
+    for (const [key, value] of Object.entries(vars)) {
+      if (value !== undefined) appliedHostStyleKeys.add(key);
+    }
+  }
+}
 
 let currentSnapshot: Snapshot | null = null;
 let boundSessionId: string | null = null;
@@ -1322,8 +1353,13 @@ app.ontoolresult = (result) => {
   if (initialized && (!pendingMutations || bindsSession)) void fetchSnapshot(false);
 };
 
+app.onhostcontextchanged = (ctx) => {
+  applyHostTheme(ctx);
+};
+
 async function init() {
   await app.connect();
+  applyHostTheme(app.getHostContext());
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   canSendMessage = Boolean(caps && (caps.message || caps.sendMessage));
   canUpdateModelContext = Boolean(caps && caps.updateModelContext);

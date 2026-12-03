@@ -6,6 +6,7 @@
   <title>Codex 监工</title>
   <style>
     :root {
+      color-scheme: light;
       --canvas: #f7f7f8;
       --surface: #ffffff;
       --surface-subtle: #f1f2f4;
@@ -15,19 +16,114 @@
       --ink-3: #646b78;
       --accent: #1d4ed8;
       --accent-soft: #eef4ff;
+      --accent-hover: #dbeafe;
+      --accent-ring: rgba(29, 78, 216, 0.18);
       --ok: #047857;
       --ok-soft: #ecfdf5;
       --warn: #b45309;
       --warn-soft: #fffbeb;
       --err: #b91c1c;
       --err-soft: #fef2f2;
+      --err-hover: #fee2e2;
+      --review: #5b3b9f;
+      --review-soft: #f3efff;
+      --btn-primary-bg: var(--ink-1);
+      --btn-primary-fg: #ffffff;
+      --btn-primary-hover: #2b2f38;
+      --focus-ring: rgba(29, 78, 216, 0.35);
+      --focus-ring-soft: rgba(29, 78, 216, 0.16);
+      --seg-hover: rgba(255, 255, 255, 0.55);
+      --seg-active-bg: var(--surface);
+      --option-bg: #ffffff;
+      --option-fg: #141518;
+      --option-disabled-fg: #646b78;
+      --badge-meta-bg: rgba(255, 255, 255, 0.72);
       --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px rgba(15, 23, 42, 0.035);
       --shadow-pill: 0 1px 3px rgba(15, 23, 42, 0.08);
+      --shadow-chip: 0 1px 2px rgba(15, 23, 42, 0.04);
       --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
       --radius-lg: 16px;
       --radius-md: 11px;
       --radius-sm: 8px;
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --canvas: var(--color-background-secondary, #0f1116);
+      --surface: var(--color-background-primary, #191d24);
+      --surface-subtle: var(--color-background-tertiary, #252b36);
+      --surface-hover: #313847;
+      --ink-1: var(--color-text-primary, #f1f3f7);
+      --ink-2: var(--color-text-secondary, #b5becd);
+      --ink-3: var(--color-text-tertiary, #9aa4b4);
+      --accent: var(--color-text-info, #93c5fd);
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --accent-hover: rgba(59, 130, 246, 0.25);
+      --accent-ring: rgba(147, 197, 253, 0.42);
+      --ok: var(--color-text-success, #6ee7b7);
+      --ok-soft: rgba(16, 185, 129, 0.16);
+      --warn: var(--color-text-warning, #fcd34d);
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --err: var(--color-text-danger, #fca5a5);
+      --err-soft: rgba(239, 68, 68, 0.16);
+      --err-hover: rgba(239, 68, 68, 0.25);
+      --review: #ddd6fe;
+      --review-soft: rgba(139, 92, 246, 0.18);
+      --btn-primary-bg: #eef0f4;
+      --btn-primary-fg: #111318;
+      --btn-primary-hover: #ffffff;
+      --focus-ring: rgba(147, 197, 253, 0.85);
+      --focus-ring-soft: rgba(147, 197, 253, 0.72);
+      --seg-hover: rgba(255, 255, 255, 0.08);
+      --seg-active-bg: #363f50;
+      --option-bg: #1c2028;
+      --option-fg: #f1f3f7;
+      --option-disabled-fg: #8f99a9;
+      --badge-meta-bg: rgba(255, 255, 255, 0.08);
+      --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.32), 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --shadow-pill: 0 1px 3px rgba(0, 0, 0, 0.32);
+      --shadow-chip: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme]) {
+        color-scheme: dark;
+        --canvas: var(--color-background-secondary, #0f1116);
+        --surface: var(--color-background-primary, #191d24);
+        --surface-subtle: var(--color-background-tertiary, #252b36);
+        --surface-hover: #313847;
+        --ink-1: var(--color-text-primary, #f1f3f7);
+        --ink-2: var(--color-text-secondary, #b5becd);
+        --ink-3: var(--color-text-tertiary, #9aa4b4);
+        --accent: var(--color-text-info, #93c5fd);
+        --accent-soft: rgba(59, 130, 246, 0.16);
+        --accent-hover: rgba(59, 130, 246, 0.25);
+        --accent-ring: rgba(147, 197, 253, 0.42);
+        --ok: var(--color-text-success, #6ee7b7);
+        --ok-soft: rgba(16, 185, 129, 0.16);
+        --warn: var(--color-text-warning, #fcd34d);
+        --warn-soft: rgba(245, 158, 11, 0.16);
+        --err: var(--color-text-danger, #fca5a5);
+        --err-soft: rgba(239, 68, 68, 0.16);
+        --err-hover: rgba(239, 68, 68, 0.25);
+        --review: #ddd6fe;
+        --review-soft: rgba(139, 92, 246, 0.18);
+        --btn-primary-bg: #eef0f4;
+        --btn-primary-fg: #111318;
+        --btn-primary-hover: #ffffff;
+        --focus-ring: rgba(147, 197, 253, 0.85);
+        --focus-ring-soft: rgba(147, 197, 253, 0.72);
+        --seg-hover: rgba(255, 255, 255, 0.08);
+        --seg-active-bg: #363f50;
+        --option-bg: #1c2028;
+        --option-fg: #f1f3f7;
+        --option-disabled-fg: #8f99a9;
+        --badge-meta-bg: rgba(255, 255, 255, 0.08);
+        --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.32), 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+        --shadow-pill: 0 1px 3px rgba(0, 0, 0, 0.32);
+        --shadow-chip: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+      }
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -80,7 +176,7 @@
       padding: 3px 10px;
       border-radius: 999px;
       background: var(--surface);
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      box-shadow: var(--shadow-chip);
       font-size: 11.5px;
       color: var(--ink-2);
       white-space: nowrap;
@@ -131,31 +227,35 @@
       cursor: pointer;
       transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
     }
-    button:hover:not(:disabled) {
+    button:hover:not(:disabled):where(:not([aria-disabled="true"])) {
       background: var(--surface-hover);
       color: var(--ink-1);
     }
-    button:active:not(:disabled) {
+    button:active:not(:disabled):where(:not([aria-disabled="true"])) {
       transform: scale(0.985);
     }
     button:focus-visible {
-      outline: 2px solid rgba(29, 78, 216, 0.35);
+      outline: 2px solid var(--focus-ring);
       outline-offset: 1px;
     }
     button:disabled {
       opacity: 0.4;
       cursor: not-allowed;
     }
+    button[aria-disabled="true"] {
+      opacity: 0.65;
+      cursor: progress;
+    }
 
     button.primary {
-      background: var(--ink-1);
-      color: #ffffff;
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-fg);
       padding: 7px 14px;
       border-radius: var(--radius-md);
     }
     button.primary:hover:not(:disabled) {
-      background: #2b2f38;
-      color: #ffffff;
+      background: var(--btn-primary-hover);
+      color: var(--btn-primary-fg);
     }
 
     button.soft {
@@ -173,7 +273,7 @@
       border-radius: var(--radius-md);
     }
     button.danger:hover:not(:disabled) {
-      background: #fee2e2;
+      background: var(--err-hover);
       color: var(--err);
     }
 
@@ -247,6 +347,7 @@
       width: 100%;
       background: var(--surface-subtle);
       color: var(--ink-1);
+      caret-color: var(--ink-1);
       border: none;
       border-radius: var(--radius-md);
       padding: 9px 12px;
@@ -254,6 +355,10 @@
       font-size: 12.5px;
       outline: none;
       transition: background 0.14s ease, box-shadow 0.14s ease;
+    }
+    input[type="text"]::placeholder, textarea::placeholder {
+      color: var(--ink-3);
+      opacity: 1;
     }
     textarea {
       font-family: var(--font);
@@ -263,7 +368,7 @@
     }
     input[type="text"]:focus, textarea:focus {
       background: var(--surface);
-      box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.16);
+      box-shadow: 0 0 0 2px var(--focus-ring-soft);
     }
 
     .chips {
@@ -307,12 +412,12 @@
       background: transparent;
       text-align: center;
     }
-    .seg button:hover:not(:disabled) {
-      background: rgba(255, 255, 255, 0.55);
+    .seg button:hover:not(:disabled):where(:not([aria-disabled="true"])) {
+      background: var(--seg-hover);
       color: var(--ink-1);
     }
     .seg button.active {
-      background: var(--surface);
+      background: var(--seg-active-bg);
       color: var(--ink-1);
       font-weight: 600;
       box-shadow: var(--shadow-pill);
@@ -356,7 +461,7 @@
       color: var(--ink-2);
     }
     .scope-btn.active {
-      background: var(--surface);
+      background: var(--seg-active-bg);
       color: var(--ink-1);
       font-weight: 600;
       box-shadow: var(--shadow-pill);
@@ -393,7 +498,7 @@
     }
     .job-item.selected {
       background: var(--accent-soft);
-      box-shadow: inset 0 0 0 1.5px rgba(29, 78, 216, 0.18);
+      box-shadow: inset 0 0 0 1.5px var(--accent-ring);
     }
 
     .job-top {
@@ -433,7 +538,7 @@
     .badge.aborted { background: var(--warn-soft); color: var(--warn); }
     .badge.whip { background: var(--warn-soft); color: var(--warn); }
     .badge.meta {
-      background: rgba(255, 255, 255, 0.72);
+      background: var(--badge-meta-bg);
       color: var(--ink-2);
       font-family: var(--mono);
     }
@@ -462,7 +567,7 @@
       color: var(--ink-2);
     }
     .tab-btn.active {
-      background: var(--surface);
+      background: var(--seg-active-bg);
       color: var(--ink-1);
       font-weight: 600;
       box-shadow: var(--shadow-pill);
@@ -537,7 +642,7 @@
       color: var(--accent);
     }
     .file-pill:hover:not(:disabled) {
-      background: #dbeafe;
+      background: var(--accent-hover);
       color: var(--accent);
     }
 
@@ -581,7 +686,7 @@
     .board-type.question { background: var(--warn-soft); color: var(--warn); }
     .board-type.blocker { background: var(--err-soft); color: var(--err); }
     .board-type.handoff { background: var(--ok-soft); color: var(--ok); }
-    .board-type.review { background: #f3efff; color: #5b3b9f; }
+    .board-type.review { background: var(--review-soft); color: var(--review); }
     .board-type.note { background: var(--surface-subtle); color: var(--ink-3); }
     .board-fields label { display: flex; align-items: center; gap: 6px; min-width: 0; }
     .board-fields select, .session-select {
@@ -590,7 +695,15 @@
       border-radius: var(--radius-sm);
       background: var(--surface-subtle);
       color: var(--ink-1);
+      color-scheme: inherit;
       font: inherit;
+    }
+    select option, select optgroup {
+      background-color: var(--option-bg);
+      color: var(--option-fg);
+    }
+    select option:disabled {
+      color: var(--option-disabled-fg);
     }
     .board-fields select { max-width: 158px; }
     .session-select {
