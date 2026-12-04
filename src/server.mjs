@@ -576,21 +576,53 @@ async function collectGitInfo(cwd, base) {
   };
 }
 
+function pickNewestCodexBinary(packageDirs) {
+  return (
+    packageDirs
+      .map((dir) => path.join(dir, "app", "resources", "codex.exe"))
+      .filter((p) => fs.existsSync(p))
+      .map((p) => ({ p, mtime: fs.statSync(p).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime)[0]?.p || null
+  );
+}
+
 function findLatestWindowsAppCodex() {
   if (process.platform !== "win32") return null;
   const programFiles = process.env.ProgramW6432 || process.env.ProgramFiles;
-  if (!programFiles) return null;
-  const base = path.join(programFiles, "WindowsApps");
+  if (programFiles) {
+    const base = path.join(programFiles, "WindowsApps");
+    try {
+      if (fs.existsSync(base)) {
+        const dirs = fs
+          .readdirSync(base)
+          .filter((d) => d.startsWith("OpenAI.Codex_"))
+          .map((d) => path.join(base, d));
+        const found = pickNewestCodexBinary(dirs);
+        if (found) return found;
+      }
+    } catch {
+      // Standard Windows users typically lack ListDirectory permission on WindowsApps (EPERM).
+    }
+  }
   try {
-    if (!fs.existsSync(base)) return null;
-    const dirs = fs
-      .readdirSync(base)
-      .filter((d) => d.startsWith("OpenAI.Codex_"))
-      .map((d) => path.join(base, d, "app", "resources", "codex.exe"))
-      .filter((p) => fs.existsSync(p))
-      .map((p) => ({ p, mtime: fs.statSync(p).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
-    return dirs[0]?.p || null;
+    const systemRoot = process.env.SystemRoot || "C:\\Windows";
+    const psExe = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const cmd = fs.existsSync(psExe) ? psExe : "powershell.exe";
+    const out = execFileSync(
+      cmd,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; (Get-AppxPackage -Name 'OpenAI.Codex').InstallLocation",
+      ],
+      { windowsHide: true, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }
+    );
+    const locations = out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return pickNewestCodexBinary(locations);
   } catch {
     return null;
   }
