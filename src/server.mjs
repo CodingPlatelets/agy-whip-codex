@@ -576,55 +576,115 @@ async function collectGitInfo(cwd, base) {
   };
 }
 
-function pickNewestCodexBinary(packageDirs) {
-  return (
-    packageDirs
-      .map((dir) => path.join(dir, "app", "resources", "codex.exe"))
-      .filter((p) => fs.existsSync(p))
-      .map((p) => ({ p, mtime: fs.statSync(p).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime)[0]?.p || null
-  );
+const WINDOWS_APP_CACHE_TTL_MS = 60_000;
+let windowsAppCodexCache = { checkedAt: 0, value: null, hasValue: false };
+let windowsAppCodexInFlight = null;
+
+function parseAppxVersion(dir) {
+  const match = path.basename(dir).match(/^OpenAI\.Codex_(\d+(?:\.\d+){0,3})_/i);
+  if (!match) return null;
+  const parts = match[1].split(".").map((n) => Number(n));
+  return parts.every((n) => Number.isSafeInteger(n)) ? parts : null;
 }
 
-function findLatestWindowsAppCodex() {
-  if (process.platform !== "win32") return null;
-  const programFiles = process.env.ProgramW6432 || process.env.ProgramFiles;
-  if (programFiles) {
-    const base = path.join(programFiles, "WindowsApps");
+function compareAppxVersions(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function isRegularFile(filePath) {
+  try {
+    return (await fs.promises.stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function pickNewestCodexBinary(packageDirs) {
+  const candidates = [];
+  for (const dir of packageDirs) {
+    if (!dir) continue;
+    const bin = path.join(dir, "app", "resources", "codex.exe");
     try {
-      if (fs.existsSync(base)) {
-        const dirs = fs
-          .readdirSync(base)
-          .filter((d) => d.startsWith("OpenAI.Codex_"))
-          .map((d) => path.join(base, d));
-        const found = pickNewestCodexBinary(dirs);
-        if (found) return found;
-      }
+      const stat = await fs.promises.stat(bin);
+      if (!stat.isFile()) continue;
+      candidates.push({ p: bin, version: parseAppxVersion(dir), mtime: stat.mtimeMs });
     } catch {
-      // Standard Windows users typically lack ListDirectory permission on WindowsApps (EPERM).
+      // Skip vanished or inaccessible package directories individually.
     }
   }
+  candidates.sort((a, b) => compareAppxVersions(b.version, a.version) || b.mtime - a.mtime);
+  return candidates[0]?.p || null;
+}
+
+async function queryRegisteredWindowsAppCodex() {
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot) return null;
+  const psExe = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  if (!(await isRegularFile(psExe))) return null;
   try {
-    const systemRoot = process.env.SystemRoot || "C:\\Windows";
-    const psExe = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const cmd = fs.existsSync(psExe) ? psExe : "powershell.exe";
-    const out = execFileSync(
-      cmd,
+    const { stdout } = await execFileAsync(
+      psExe,
       [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; (Get-AppxPackage -Name 'OpenAI.Codex').InstallLocation",
       ],
-      { windowsHide: true, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }
+      { windowsHide: true, encoding: "utf8", timeout: 5000 }
     );
-    const locations = out
+    const locations = String(stdout ?? "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
-    return pickNewestCodexBinary(locations);
+    return await pickNewestCodexBinary(locations);
   } catch {
     return null;
+  }
+}
+
+async function scanWindowsAppsDirectoryCodex() {
+  const programFiles = process.env.ProgramW6432 || process.env.ProgramFiles;
+  if (!programFiles) return null;
+  const base = path.join(programFiles, "WindowsApps");
+  try {
+    const entries = await fs.promises.readdir(base);
+    const dirs = entries
+      .filter((d) => d.startsWith("OpenAI.Codex_"))
+      .map((d) => path.join(base, d));
+    return await pickNewestCodexBinary(dirs);
+  } catch {
+    // Standard Windows users typically lack ListDirectory permission on WindowsApps (EPERM).
+    return null;
+  }
+}
+
+async function findLatestWindowsAppCodex() {
+  if (process.platform !== "win32") return null;
+  const now = Date.now();
+  if (windowsAppCodexCache.hasValue && now - windowsAppCodexCache.checkedAt < WINDOWS_APP_CACHE_TTL_MS) {
+    if (!windowsAppCodexCache.value || (await isRegularFile(windowsAppCodexCache.value))) {
+      return windowsAppCodexCache.value;
+    }
+  }
+  if (windowsAppCodexInFlight) return windowsAppCodexInFlight;
+  const probe = (async () => {
+    const found = (await queryRegisteredWindowsAppCodex()) || (await scanWindowsAppsDirectoryCodex());
+    windowsAppCodexCache = { checkedAt: Date.now(), value: found, hasValue: true };
+    return found;
+  })();
+  windowsAppCodexInFlight = probe;
+  try {
+    return await probe;
+  } finally {
+    if (windowsAppCodexInFlight === probe) windowsAppCodexInFlight = null;
   }
 }
 
@@ -732,18 +792,18 @@ class CodexAppServerClient {
     this.terminatingChildren = new Set();
   }
 
-  resolveLaunchSpec() {
-    if (process.env.CODEX_BINARY_PATH && fs.existsSync(process.env.CODEX_BINARY_PATH)) {
+  async resolveLaunchSpec() {
+    if (process.env.CODEX_BINARY_PATH && (await isRegularFile(process.env.CODEX_BINARY_PATH))) {
       return { command: process.env.CODEX_BINARY_PATH, args: ["app-server", "--stdio"] };
     }
-    const winApp = findLatestWindowsAppCodex();
+    const winApp = await findLatestWindowsAppCodex();
     if (winApp) {
       return { command: winApp, args: ["app-server", "--stdio"] };
     }
     if (process.platform === "win32") {
       const appData = process.env.APPDATA || "";
       const codexJs = path.join(appData, "npm", "node_modules", "@openai", "codex", "bin", "codex.js");
-      if (appData && fs.existsSync(codexJs)) {
+      if (appData && (await isRegularFile(codexJs))) {
         return { command: process.execPath, args: [codexJs, "app-server", "--stdio"] };
       }
       return { command: "cmd.exe", args: ["/d", "/s", "/c", "codex app-server --stdio"] };
@@ -764,7 +824,10 @@ class CodexAppServerClient {
       this.state = "starting";
       this.lastError = undefined;
 
-      const spec = this.resolveLaunchSpec();
+      const spec = await this.resolveLaunchSpec();
+      if (this.generation !== gen) {
+        throw new Error("连接在启动期间已被替换或停止");
+      }
       const child = spawn(spec.command, spec.args, {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -827,7 +890,7 @@ class CodexAppServerClient {
         conn,
         "initialize",
         {
-          clientInfo: { name: "codex-overseer", version: "1.5.1" },
+          clientInfo: { name: "codex-overseer", version: "1.5.2" },
           capabilities: {},
         },
         15_000
@@ -1673,7 +1736,7 @@ function trackJob(job, run) {
 
 const server = new McpServer({
   name: "codex-overseer",
-  version: "1.5.1",
+  version: "1.5.2",
 });
 
 server.registerResource(

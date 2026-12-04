@@ -102,11 +102,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          TAG_BODY=""
+          if [ "$(git cat-file -t "refs/tags/${RELEASE_TAG}" 2>/dev/null)" = "tag" ]; then
+            TAG_BODY="$(git for-each-ref "refs/tags/${RELEASE_TAG}" --format='%(contents:body)')"
+          fi
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          cat > "$NOTES_FILE" <<EOF
-          ## agy-whip-codex ${RELEASE_TAG}（Codex 监工）
-
+          {
+            printf '## agy-whip-codex %s（Codex 监工）\n\n' "$RELEASE_TAG"
+            if [ -n "$(printf '%s' "$TAG_BODY" | tr -d '[:space:]')" ]; then
+              printf '### 更新内容\n\n%s\n\n' "$TAG_BODY"
+            fi
+            cat <<EOF
           ### 开箱即用安装（免 \`npm ci\` / 免构建，Windows・macOS・Linux 通用）
+
           下载下方 \`agy-whip-codex-${RELEASE_TAG}.zip\`（或 \`.tar.gz\`），直接解压到 Antigravity 插件目录即可立即生效（已预编译 \`dist/monitor.html\` 并附带纯 JS 运行时依赖）：
 
           - **Windows**：解压到 \`%USERPROFILE%\\.gemini\\config\\plugins\\\`（解压后目录为 \`...\\plugins\\agy-whip-codex\\\`）
@@ -117,6 +125,7 @@ jobs:
           ---
 
           EOF
+          } > "$NOTES_FILE"
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
