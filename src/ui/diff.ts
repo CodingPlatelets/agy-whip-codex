@@ -1,6 +1,7 @@
 import { escapeHtml } from "./html.ts";
 
 export const LIVE_DIFF_HEADER = "[当前工作区实时 Diff]";
+export const DIFF_TRUNCATION_PREFIX = "... [diff 已截断";
 
 const FILE_HEADER = /^(?:index |--- |\+\+\+ |new file mode |deleted file mode |old mode |new mode |(?:rename|copy) (?:from|to) |(?:dis)?similarity index |Binary files |GIT binary patch$)/;
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
@@ -16,7 +17,7 @@ export function renderDiff(text: string): string {
   return lines.map((line) => {
     let style = "diff-ctx";
     let content = escapeHtml(line);
-    if (line === LIVE_DIFF_HEADER || line.startsWith("... [diff 已截断") ||
+    if (line === LIVE_DIFF_HEADER || line.startsWith(DIFF_TRUNCATION_PREFIX) ||
         line === "\\ No newline at end of file") {
       style = "diff-meta";
     } else if (isUnified) {
@@ -37,7 +38,7 @@ export function renderDiff(text: string): string {
         } else if (line.startsWith("-")) {
           style = "diff-del";
           oldRemaining = Math.max(0, oldRemaining - 1);
-        } else if (line.startsWith(" ")) {
+        } else if (line === "" || line.startsWith(" ")) {
           oldRemaining = Math.max(0, oldRemaining - 1);
           newRemaining = Math.max(0, newRemaining - 1);
         }

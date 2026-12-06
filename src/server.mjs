@@ -54,6 +54,8 @@ const MAX_LATEST_RESPONSE_CHARS = 60_000;
 const MAX_SNAPSHOT_RESPONSES_BYTES = 240_000;
 const MAX_STORED_RESPONSE_CHARS = 120_000;
 const MAX_MODEL_RESPONSE_CHARS = 16_000;
+const MAX_DIFF_CHARS = 40_000;
+const DIFF_TRUNCATION_MARKER = "\n\n... [diff 已截断，超过 40000 字符]";
 const HISTORY_RESPONSE_TRUNCATION = "\n\n…（该轮历史回复已截断）";
 const LATEST_RESPONSE_TRUNCATION = "\n\n…（该轮回复已截断）";
 const SNAPSHOT_RESPONSE_TRUNCATION = "\n\n…（超出侧边栏快照体积上限，已截断）";
@@ -137,11 +139,25 @@ function sanitizeSettings(raw) {
 }
 
 function sliceResponseText(text, end) {
-  // Keep a UTF-16 surrogate pair together when cutting a reply.
+  // Keep a UTF-16 surrogate pair together when cutting text.
   const last = text.charCodeAt(end - 1);
   const next = text.charCodeAt(end);
   if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end -= 1;
   return text.slice(0, end);
+}
+
+function sliceTailSurrogateSafe(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  const previous = text.charCodeAt(start - 1);
+  const first = text.charCodeAt(start);
+  if (previous >= 0xD800 && previous <= 0xDBFF && first >= 0xDC00 && first <= 0xDFFF) start += 1;
+  return text.slice(start);
+}
+
+function truncateDiffText(raw) {
+  const text = raw.trim();
+  return text.length > MAX_DIFF_CHARS ? sliceResponseText(text, MAX_DIFF_CHARS) + DIFF_TRUNCATION_MARKER : text;
 }
 
 function truncateResponseText(text, limit, marker) {
@@ -621,15 +637,9 @@ async function collectGitInfo(cwd, base) {
   if (statusOut === null && statOut === null && diffOut === null) return null;
 
   const changedFiles = parsePorcelainZ(statusOut || "", repoRoot);
-  const MAX_DIFF_CHARS = 40_000;
-  let diffText = (diffOut || "").trim();
-  if (diffText.length > MAX_DIFF_CHARS) {
-    diffText = `${diffText.slice(0, MAX_DIFF_CHARS)}\n\n... [diff 已截断，超过 ${MAX_DIFF_CHARS} 字符]`;
-  }
-
   return {
     diffStat: (statOut || "").trim(),
-    diffText,
+    diffText: truncateDiffText(diffOut || ""),
     changedFiles,
   };
 }
@@ -1135,7 +1145,7 @@ class CodexAppServerClient {
     if (method === "item/agentMessage/delta") {
       const delta = params.delta || "";
       if (delta) {
-        job._turnStreamText = ((job._turnStreamText || "") + delta).slice(-MAX_STORED_RESPONSE_CHARS);
+        job._turnStreamText = sliceTailSurrogateSafe((job._turnStreamText || "") + delta, MAX_STORED_RESPONSE_CHARS);
         job.lastResponse = job._turnStreamText;
         addJobEvent(job, "delta", delta);
       }
@@ -1158,7 +1168,7 @@ class CodexAppServerClient {
       if (item?.type === "agentMessage" && typeof item.text === "string" && item.text.trim()) {
         job._finalAgentMessages = job._finalAgentMessages || [];
         job._finalAgentMessages.push(item.text);
-        job.lastResponse = job._finalAgentMessages.join("\n\n").slice(-MAX_STORED_RESPONSE_CHARS);
+        job.lastResponse = sliceTailSurrogateSafe(job._finalAgentMessages.join("\n\n"), MAX_STORED_RESPONSE_CHARS);
       }
       const desc = describeThreadItem(item, "completed");
       if (desc) addJobEvent(job, desc.type, desc.text);
@@ -1167,7 +1177,7 @@ class CodexAppServerClient {
 
     if (method === "turn/diff/updated") {
       if (typeof params.diff === "string") {
-        job.diffText = params.diff.trim().slice(0, 40_000);
+        job.diffText = truncateDiffText(params.diff);
         addJobEvent(job, "patch", "工作区 diff 已更新");
       }
       return;
@@ -1211,7 +1221,7 @@ class CodexAppServerClient {
       .filter((it) => it?.type === "agentMessage" && typeof it.text === "string" && it.text.trim())
       .map((it) => it.text);
     if (texts.length > 0) {
-      job.lastResponse = texts.join("\n\n").slice(-MAX_STORED_RESPONSE_CHARS);
+      job.lastResponse = sliceTailSurrogateSafe(texts.join("\n\n"), MAX_STORED_RESPONSE_CHARS);
     }
 
     if (status === "completed") {

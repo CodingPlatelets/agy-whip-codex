@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
-import { fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
+import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
 import { escapeHtml } from "./html.ts";
 import { setRichText } from "./markdown.ts";
 
@@ -207,6 +207,7 @@ let viewSeq = 0;
 let fetchingSeq = 0;
 let scopePending = true;
 let pendingMutations = 0;
+let pendingDetailRefresh = false;
 let clearingHistory = false;
 let pollTimer: number | null = null;
 let canSendMessage = false;
@@ -275,6 +276,7 @@ const el = {
   tabPrompts: document.getElementById("tab-prompts")!,
   tabDiff: document.getElementById("tab-diff")!,
   diffFiles: document.getElementById("diff-files")!,
+  diffNotice: document.getElementById("diff-notice")!,
   diffContent: document.getElementById("diff-content")!,
   btnAbortJob: document.getElementById("btn-abort-job") as HTMLButtonElement,
   btnDeleteJob: document.getElementById("btn-delete-job") as HTMLButtonElement,
@@ -541,7 +543,13 @@ function switchView(view: "jobs" | "board") {
   const needsSnapshot = view === "board"
     ? Boolean(boundSessionId)
     : switchedView && (activeTab === "prompts" || activeTab === "response");
-  if (needsSnapshot && initialized && !pendingMutations) void fetchSnapshot(false);
+  if (needsSnapshot && initialized) {
+    if (!pendingMutations) {
+      void fetchSnapshot(false);
+    } else if (view === "jobs") {
+      pendingDetailRefresh = true;
+    }
+  }
 }
 
 function renderBoard(snap: Snapshot | null) {
@@ -807,6 +815,7 @@ function renderSnapshot(snap: Snapshot) {
 
 function resetDetailContent() {
   renderedPrompts = renderedResponses = renderedDiff = null;
+  el.diffNotice.hidden = true;
   promptScrollTop = responseScrollTop = diffScrollTop = diffScrollLeft = 0;
   for (const node of [el.tabPrompts, el.tabResponse, el.diffContent]) {
     node.replaceChildren();
@@ -826,6 +835,7 @@ function renderJobDiff(detail: JobDetail) {
     diffScrollLeft = el.diffContent.scrollLeft;
   }
   const diff = text || stat;
+  el.diffNotice.hidden = !(diff?.startsWith(DIFF_TRUNCATION_PREFIX) || diff?.includes(`\n${DIFF_TRUNCATION_PREFIX}`));
   el.diffContent.innerHTML = diff
     ? `<div class="diff-lines">${renderDiff(prefix + diff)}</div>`
     : '<div class="diff-empty">（当前工作目录暂无 git diff 改动，或非 git 仓库）</div>';
@@ -966,6 +976,7 @@ function applySnapshot(seq: number, snap?: Snapshot) {
 
 function resetScopeView() {
   scopePending = true;
+  pendingDetailRefresh = false;
   selectedJobId = null;
   renderedJobId = null;
   resetDetailContent();
@@ -1040,12 +1051,17 @@ async function mutateSnapshot(
     if (seq === viewSeq) throw error;
   } finally {
     pendingMutations -= 1;
-    if (!pendingMutations && fetchingSeq !== viewSeq) scheduleNextPoll(seq === viewSeq ? 1500 : 0);
+    if (!pendingMutations && fetchingSeq !== viewSeq) {
+      const nextMs = pendingDetailRefresh || seq !== viewSeq ? 0 : 1500;
+      pendingDetailRefresh = false;
+      scheduleNextPoll(nextMs);
+    }
   }
 }
 
 async function fetchSnapshot(refreshGit = false) {
   const reqSeq = beginViewRequest();
+  pendingDetailRefresh = false;
   fetchingSeq = reqSeq;
   const requestedJobId = selectedJobId;
   let nextMs = 4500;

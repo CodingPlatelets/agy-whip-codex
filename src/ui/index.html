@@ -606,6 +606,16 @@
       word-break: break-word;
     }
     .diff-box { padding: 8px 0; tab-size: 4; white-space: normal; }
+    .diff-notice {
+      margin-bottom: 8px;
+      padding: 6px 10px;
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-radius: var(--radius-sm);
+      font-size: 11.5px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
     .diff-lines { width: max-content; min-width: 100%; }
     .diff-line {
       padding-inline: 14px;
@@ -972,6 +982,7 @@
       <div id="tab-response" class="prompt-list" role="tabpanel" aria-labelledby="btn-tab-response" tabindex="0" hidden></div>
       <div id="tab-diff" hidden>
         <div class="file-list" id="diff-files"></div>
+        <div class="diff-notice" id="diff-notice" hidden>Diff 超过 40,000 字符，仅展示前段内容。其余改动请通过上方文件列表或在编辑器中查看。</div>
         <div class="diff-box" id="diff-content"></div>
       </div>
       <div id="tab-prompts" class="prompt-list" role="tabpanel" aria-labelledby="btn-tab-prompts" tabindex="0" hidden></div>
