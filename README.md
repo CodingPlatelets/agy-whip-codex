@@ -97,6 +97,12 @@ npm ci --no-audit --no-fund
 npm run build:ui
 ```
 
+### 方式三：直接让 Gemini（Antigravity）帮你装（最省心）
+
+懒得手动下载解压或敲命令？直接在 Antigravity 对话框里贴上仓库地址让它代劳即可：
+
+> 「帮我安装一下这个 Antigravity 插件：https://github.com/kingrichsound/agy-whip-codex （优先下载最新 Release 开箱即用包解压到 `~/.gemini/config/plugins/agy-whip-codex`，如果拉不到 Release 就 git clone 后 `npm ci && npm run build:ui`）」
+
 安装完成后无需重启，Antigravity 会自动发现该插件：
 
 - 在 **Customizations / 插件管理页** 找到 **Codex 监工** 即可一键开启或关闭；
