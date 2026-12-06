@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { DEFAULT_DRAGON_SPEAK_LEVEL, normalizeDragonSpeakLevel } from "./dragon-speak.mjs";
+import { sanitizeRateLimitsRecord } from "./rate-limits.mjs";
+import { parseSemver } from "./update-check.mjs";
 
 const MAX_HISTORY_JOBS = 50;
 const MAX_EVENTS_PER_JOB = 200;
@@ -28,6 +30,7 @@ const DEFAULT_SETTINGS = {
   maxWaitSeconds: 25,
   dragonSpeakLevel: DEFAULT_DRAGON_SPEAK_LEVEL,
   renderMarkdown: true,
+  dismissedUpdateVersion: "",
   revision: 0,
 };
 
@@ -56,6 +59,8 @@ const NONCE_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const TURN_INPUT_PATTERN = /^[a-zA-Z0-9_-]+\.w\d+\.[a-zA-Z0-9_-]{1,64}\.json(?:\.[a-zA-Z0-9_-]+\.[a-f0-9]+\.tmp)?$/;
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES"]);
 const SIGNAL_WRITE_RETRY_ERRORS = new Set(["EBUSY", "EPERM", "EACCES", "EINTR", "EAGAIN", "EMFILE", "ENFILE"]);
+const RATE_LIMITS_FIELDS = ["primary", "secondary", "credits"];
+const RATE_LIMITS_LOCK_WAIT_MS = 500;
 
 function loadJson(filePath, fallback) {
   try {
@@ -112,6 +117,7 @@ function sanitizeSettings(raw) {
     maxWaitSeconds: maxWait,
     dragonSpeakLevel: normalizeDragonSpeakLevel(obj.dragonSpeakLevel),
     renderMarkdown: typeof obj.renderMarkdown === "boolean" ? obj.renderMarkdown : DEFAULT_SETTINGS.renderMarkdown,
+    dismissedUpdateVersion: parseSemver(obj.dismissedUpdateVersion)?.canonical || "",
     revision: Number.isSafeInteger(obj.revision) && obj.revision >= 0 ? obj.revision : 0,
   };
 }
@@ -253,12 +259,12 @@ function ownerPid(instanceId) {
   return typeof instanceId === "string" ? Number(instanceId.match(/^inst_(\d+)_/)?.[1]) || 0 : 0;
 }
 
-function withFileLock(lockPath, instanceId, update) {
+function withFileLock(lockPath, instanceId, update, waitMs = 5000) {
   // Publish the owner and acquire the lock in one filesystem operation.
   const candidate = `${lockPath}.${instanceId}`;
   fs.writeFileSync(candidate, instanceId);
   const wait = new Int32Array(new SharedArrayBuffer(4));
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + waitMs;
   try {
     while (true) {
       try {
@@ -270,8 +276,9 @@ function withFileLock(lockPath, instanceId, update) {
         if (owner && !isPidAlive(ownerPid(owner))) {
           reclaimLock(lockPath, candidate, owner, `${lockPath}.${owner}.reclaim`, instanceId);
         }
-        if (Date.now() >= deadline) throw new Error(`Timed out acquiring ${path.basename(lockPath)}`);
-        Atomics.wait(wait, 0, 0, 15);
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw new Error(`Timed out acquiring ${path.basename(lockPath)}`);
+        Atomics.wait(wait, 0, 0, Math.min(15, remainingMs));
       }
     }
     try {
@@ -520,6 +527,8 @@ function createJobStore({ dataDir, instanceId }) {
   const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
   const JOBS_LOCK = path.join(DATA_DIR, "jobs.lock");
   const MODELS_FILE = path.join(DATA_DIR, "models.json");
+  const RATE_LIMITS_FILE = path.join(DATA_DIR, "rate-limits.json");
+  const RATE_LIMITS_LOCK = path.join(DATA_DIR, "rate-limits.lock");
   fs.mkdirSync(SIGNALS_DIR, { recursive: true });
 
   let settings = sanitizeSettings(loadJson(SETTINGS_FILE, {}));
@@ -584,6 +593,118 @@ function createJobStore({ dataDir, instanceId }) {
     };
     saveJson(MODELS_FILE, entry, instanceId);
     return entry;
+  }
+
+  function loadRateLimitsState() {
+    const raw = loadJson(RATE_LIMITS_FILE, null);
+    const record = sanitizeRateLimitsRecord(raw);
+    const clearedOrders = {};
+    // Keep the order of explicit clears so an older response cannot restore a missing field.
+    for (const field of RATE_LIMITS_FIELDS) {
+      const clearedAtOrder = raw?.clearedOrders?.[field];
+      if (record.samples[field] === null && Number.isSafeInteger(clearedAtOrder) && clearedAtOrder >= 0) {
+        clearedOrders[field] = clearedAtOrder;
+        record.nextOrder = Math.max(record.nextOrder, clearedAtOrder);
+      }
+    }
+    return { record, clearedOrders };
+  }
+
+  function loadRateLimits() {
+    return loadRateLimitsState().record;
+  }
+
+  function saveRateLimits(record, clearedOrders) {
+    const sanitized = sanitizeRateLimitsRecord(record);
+    saveJson(RATE_LIMITS_FILE, { ...sanitized, clearedOrders }, instanceId);
+    return sanitized;
+  }
+
+  function withRateLimitsLock(update, waitMs = RATE_LIMITS_LOCK_WAIT_MS) {
+    try {
+      return withFileLock(RATE_LIMITS_LOCK, instanceId, update, waitMs);
+    } catch {
+      // Quota telemetry is best effort, including during lock contention or I/O failures.
+      return undefined;
+    }
+  }
+
+  function reserveRateLimitsOrder() {
+    return withRateLimitsLock(() => {
+      const { record, clearedOrders } = loadRateLimitsState();
+      if (record.nextOrder === Number.MAX_SAFE_INTEGER) return undefined;
+      record.nextOrder += 1;
+      return saveRateLimits(record, clearedOrders).nextOrder;
+    });
+  }
+
+  function clearRateLimitsSamples(samples, clearedOrders, order) {
+    samples.status = "unsupported";
+    for (const field of RATE_LIMITS_FIELDS) {
+      samples[field] = null;
+      clearedOrders[field] = order;
+    }
+  }
+
+  function commitRateLimitsObservation({ order, normalized, nowMs = Date.now() }, { lockWaitMs } = {}) {
+    if (normalized?.status !== "ok" && normalized?.status !== "unsupported") return loadRateLimits();
+    return withRateLimitsLock(() => {
+      const { record, clearedOrders } = loadRateLimitsState();
+      const { samples, refresh } = record;
+      if (!Number.isSafeInteger(order) && record.nextOrder === Number.MAX_SAFE_INTEGER) return record;
+      const effectiveOrder = Number.isSafeInteger(order) ? order : record.nextOrder + 1;
+      record.nextOrder = Math.max(record.nextOrder, effectiveOrder);
+      const fieldOrder = (field) => samples[field]?.order ?? clearedOrders[field] ?? 0;
+
+      if (normalized.status === "unsupported") {
+        if (RATE_LIMITS_FIELDS.some((field) => fieldOrder(field) > effectiveOrder)) return record;
+        clearRateLimitsSamples(samples, clearedOrders, effectiveOrder);
+      } else {
+        let accepted = false;
+        for (const field of RATE_LIMITS_FIELDS) {
+          const sample = normalized.bucket[field];
+          if (fieldOrder(field) > effectiveOrder || (normalized.partial && sample === undefined)) continue;
+          samples[field] = sample == null ? null : { ...sample, order: effectiveOrder };
+          if (sample == null) clearedOrders[field] = effectiveOrder;
+          else delete clearedOrders[field];
+          accepted = true;
+        }
+        if (!accepted) return record;
+        samples.status = "available";
+      }
+
+      if (effectiveOrder >= (refresh.order ?? 0)) {
+        refresh.order = effectiveOrder;
+        refresh.failureCount = 0;
+        refresh.lastAttemptAtMs = nowMs;
+        refresh.lastSuccessAtMs = nowMs;
+        refresh.nextAttemptAtMs = null;
+      }
+      return saveRateLimits(record, clearedOrders);
+    }, lockWaitMs) ?? loadRateLimits();
+  }
+
+  function recordRateLimitsFailure({ order, nowMs = Date.now(), unsupported = false, cooldownMs = 60_000 } = {}) {
+    return withRateLimitsLock(() => {
+      const { record, clearedOrders } = loadRateLimitsState();
+      const effectiveOrder = Number.isSafeInteger(order)
+        ? order
+        : Math.min(Number.MAX_SAFE_INTEGER, record.nextOrder + 1);
+      record.nextOrder = Math.max(record.nextOrder, effectiveOrder);
+      const { refresh } = record;
+      if (effectiveOrder < (refresh.order ?? 0)) return record;
+      if (unsupported) {
+        const fieldOrder = (field) => record.samples[field]?.order ?? clearedOrders[field] ?? 0;
+        if (!RATE_LIMITS_FIELDS.some((field) => fieldOrder(field) > effectiveOrder)) {
+          clearRateLimitsSamples(record.samples, clearedOrders, effectiveOrder);
+        }
+      }
+      refresh.order = effectiveOrder;
+      refresh.failureCount = Math.min(Number.MAX_SAFE_INTEGER, refresh.failureCount + 1);
+      refresh.lastAttemptAtMs = nowMs;
+      refresh.nextAttemptAtMs = nowMs + cooldownMs;
+      return saveRateLimits(record, clearedOrders);
+    }) ?? loadRateLimits();
   }
 
   function loadJobsStrict() {
@@ -835,8 +956,10 @@ function createJobStore({ dataDir, instanceId }) {
 
   return {
     DATA_DIR, SIGNALS_DIR, TURNS_DIR, WORKTREES_DIR, SETTINGS_FILE, SETTINGS_LOCK, JOBS_FILE, JOBS_LOCK, MODELS_FILE,
+    RATE_LIMITS_FILE, RATE_LIMITS_LOCK,
     refreshSettings, loadSettingsStrict, updateSettingsLocked, enforceSandbox,
     loadCachedModels, saveCachedModels,
+    loadRateLimits, reserveRateLimitsOrder, commitRateLimitsObservation, recordRateLimitsFailure,
     loadJobsStrict, loadJobs, isLiveForeignJob, isJobOwnerAlive, updateJobs, reconcileStaleJobs,
     signalName, writeCompletionSignal, readCompletionSignal, waitForTurnCompletion,
     turnInputPath, writeTurnInput, readTurnInput, removeTurnInput, sweepExpiredTurnInputs,

@@ -4,6 +4,8 @@ import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff }
 import { escapeHtml } from "./html.ts";
 import { setRichText } from "./markdown.ts";
 
+declare const __APP_VERSION__: string;
+
 type DragonSpeakLevel = "L0" | "L1" | "L2" | "L3";
 
 interface Settings {
@@ -62,11 +64,20 @@ interface RenderedTurns {
   markdown: boolean;
 }
 
+interface JobWorkspace {
+  kind: "direct" | "preparing" | "worktree" | "cleaned" | "unavailable";
+  label?: string;
+  shortPath?: string;
+  copyPath?: string;
+}
+
 interface JobSummary {
   jobId: string;
   sessionId?: string;
   agentName: string;
   worktreePath?: string;
+  workspace?: JobWorkspace;
+  canDelete?: boolean;
   threadId?: string;
   title: string;
   cwd?: string;
@@ -110,7 +121,28 @@ interface SessionSummary {
   messageCount: number;
 }
 
+interface QuotaWindow {
+  remainingPercent: number;
+  usedPercent?: number;
+  windowDurationMins?: number | null;
+  resetsAt?: number | null;
+  resetPassed: boolean;
+}
+
+interface UpdateView {
+  status: "unknown" | "disabled" | "update_available" | "ahead" | "up_to_date";
+  latestVersion: string | null;
+  availableUpdate: { version: string; releaseUrl: string } | null;
+}
+
 interface Snapshot {
+  version?: string;
+  quota?: {
+    status: "unknown" | "available" | "stale" | "unsupported";
+    primary?: QuotaWindow | null;
+    secondary?: QuotaWindow | null;
+  };
+  update?: UpdateView;
   engine: {
     state: "idle" | "starting" | "ready" | "error";
     pid?: number;
@@ -141,7 +173,8 @@ const BOARD_TYPES = new Set<BoardMessageType>(["note", "contract", "question", "
 const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。";
 const UNBOUND_BOARD_NOTICE = "可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。";
 
-const app = new App({ name: "codex-overseer-monitor", version: "1.5.3" }, {});
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.0.0";
+const app = new App({ name: "codex-overseer-monitor", version: APP_VERSION }, {});
 
 let currentHostTheme: "light" | "dark" | null = null;
 const appliedHostStyleKeys = new Set<string>();
@@ -185,6 +218,7 @@ let viewScope: "session" | "all" = "session";
 let selectedJobId: string | null = null;
 let renderedJobId: string | null = null;
 let renderedJobWhipCount: number | null = null;
+let renderedWorkspace: JobWorkspace | undefined;
 type DetailTab = "events" | "response" | "diff" | "prompts";
 let activeTab: DetailTab = "events";
 let renderedPrompts: RenderedTurns | null = null;
@@ -232,6 +266,11 @@ const el = {
   engineError: document.getElementById("engine-error")!,
   btnRefresh: document.getElementById("btn-refresh") as HTMLButtonElement,
   btnEngine: document.getElementById("btn-engine") as HTMLButtonElement,
+  quotaStrip: document.getElementById("quota-strip") as HTMLButtonElement,
+  versionText: document.getElementById("version-text")!,
+  btnUpdateOpen: document.getElementById("btn-update-open") as HTMLButtonElement,
+  btnUpdateDismiss: document.getElementById("btn-update-dismiss") as HTMLButtonElement,
+  updateLink: document.getElementById("update-link") as HTMLInputElement,
   viewJobs: document.getElementById("view-jobs") as HTMLButtonElement,
   viewBoard: document.getElementById("view-board") as HTMLButtonElement,
   sessionSelect: document.getElementById("session-select") as HTMLSelectElement,
@@ -269,6 +308,9 @@ const el = {
   detailCard: document.getElementById("detail-card")!,
   detailTitle: document.getElementById("detail-title")!,
   detailMeta: document.getElementById("detail-meta")!,
+  detailWorkspace: document.getElementById("detail-workspace") as HTMLButtonElement,
+  workspaceMode: document.getElementById("workspace-mode")!,
+  workspacePath: document.getElementById("workspace-path")!,
   detailThread: document.getElementById("detail-thread")!,
   btnRefreshDiff: document.getElementById("btn-refresh-diff") as HTMLButtonElement,
   detailMarkdown: document.getElementById("detail-markdown")!,
@@ -516,7 +558,9 @@ function jobActionArgs(jobId: string): Record<string, string> {
 
 function updateClearHistoryButton() {
   el.btnClearHistory.disabled = clearingHistory || scopePending ||
-    !currentSnapshot?.jobs.some((j) => j.status !== "running" && !j.worktreePath);
+    !currentSnapshot?.jobs.some((j) =>
+      j.canDelete ?? (j.status !== "running" && !j.worktreePath && j.workspace?.kind !== "worktree")
+    );
 }
 
 function switchView(view: "jobs" | "board") {
@@ -620,6 +664,103 @@ function renderBoard(snap: Snapshot | null) {
   });
 }
 
+function quotaWindowLabel(minutes: QuotaWindow["windowDurationMins"], fallback: string) {
+  if (!minutes) return fallback;
+  if (minutes === 10_080) return "周";
+  if (minutes < 60) return `${Math.round(minutes)}m`;
+  return minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
+}
+
+function renderQuota(quota?: Snapshot["quota"]) {
+  const refreshHint = "点击刷新 Codex 剩余额度";
+  const tooltip: string[] = [];
+  const windows = [[quota?.primary, "短期"], [quota?.secondary, "长期"]] as const;
+  const parts = windows.flatMap(([window, fallback]) => {
+    if (!window || quota?.status === "unknown" || quota?.status === "unsupported") return [];
+    const label = quotaWindowLabel(window.windowDurationMins, fallback);
+    const { remainingPercent, usedPercent = 100 - remainingPercent, resetPassed, resetsAt } = window;
+    const resetTime = resetsAt == null ? null : new Date(resetsAt * 1000);
+    tooltip.push(`${label} 剩余 ${remainingPercent}% · 已用 ${usedPercent}%` +
+      (resetTime ? ` · 本地重置时间 ${resetTime.toLocaleString()}` : "") +
+      (resetPassed ? " · 已过重置时间，待刷新" : ""));
+    if (resetPassed) return [`<span class="quota-window">${label} 待刷新</span>`];
+
+    const tone = remainingPercent <= 5 ? " critical" : remainingPercent <= 20 ? " low" : "";
+    const resetClock = tone === " critical" && resetTime ? ` · ${resetTime.toTimeString().slice(0, 5)}重置` : "";
+    return [`<span class="quota-window${tone}">${label} ${remainingPercent}%${resetClock}<span class="quota-bar" aria-hidden="true"><span class="quota-fill" style="width:${remainingPercent}%"></span></span></span>`];
+  });
+  const html = parts.join("") || (quota?.status === "unsupported" ? "额度不可用" : "额度 --");
+  if (buttonMarkup.get(el.quotaStrip) !== html) {
+    el.quotaStrip.innerHTML = html;
+    buttonMarkup.set(el.quotaStrip, html);
+  }
+  el.quotaStrip.title = [...tooltip, refreshHint].join("\n");
+}
+
+function versionLabel(version: string) {
+  return version.startsWith("v") ? version : `v${version}`;
+}
+
+function renderUpdate(snap: Snapshot | null) {
+  const current = versionLabel(snap?.version || APP_VERSION);
+  const update = snap?.update;
+  const available = update?.availableUpdate;
+  const latest = update?.latestVersion ? versionLabel(update.latestVersion) : null;
+  let title = `当前 ${current}`;
+  if (update?.status === "ahead" && latest) title += ` · 领先公开版 ${latest}`;
+  if (update?.status === "up_to_date") title += " · 已是最新";
+  if (update?.status === "update_available" && !available && latest) title += ` · 已忽略 ${latest}`;
+  if (update?.status === "disabled") title += " · 更新检查已关闭";
+  if (update?.status === "unknown") title += " · 暂无更新信息";
+
+  el.versionText.textContent = current;
+  el.versionText.title = title;
+  el.versionText.hidden = Boolean(available);
+  el.btnUpdateOpen.hidden = el.btnUpdateDismiss.hidden = !available;
+  if (available) {
+    el.btnUpdateOpen.textContent = `↑ 新版 ${versionLabel(available.version)} ↗`;
+    el.btnUpdateOpen.title = `${title} · 打开发布页面`;
+  }
+  if (el.updateLink.value !== available?.releaseUrl) {
+    el.updateLink.hidden = true;
+    el.updateLink.value = "";
+  }
+}
+
+function workspaceBadge(workspace?: JobWorkspace) {
+  if (!workspace?.label) return "";
+  const { kind, label, copyPath, shortPath } = workspace;
+  if (kind === "unavailable") return "";
+  const prefix = {
+    direct: "",
+    worktree: "wt · ",
+    preparing: "wt 准备中 · ",
+    cleaned: "wt(已清理) · ",
+  }[kind];
+  const cssClass = kind === "direct" || kind === "cleaned" ? " badge-ws" : " badge-wt";
+  return `<span class="badge meta${cssClass}" title="${escapeHtml(copyPath || shortPath || label)}">${prefix}${escapeHtml(label)}</span>`;
+}
+
+function renderDetailWorkspace(workspace?: JobWorkspace, switchedJob = false) {
+  if (!switchedJob && renderedWorkspace?.kind === workspace?.kind &&
+      renderedWorkspace?.shortPath === workspace?.shortPath && renderedWorkspace?.copyPath === workspace?.copyPath) return;
+  renderedWorkspace = workspace;
+  el.detailWorkspace.hidden = !workspace;
+  if (!workspace) return;
+
+  const mode = {
+    direct: "工作区",
+    worktree: "Worktree",
+    preparing: "Worktree (准备中)",
+    cleaned: "Worktree (已清理)",
+    unavailable: "工作区不可用",
+  }[workspace.kind];
+  el.workspaceMode.textContent = workspace.shortPath ? `${mode} · ` : mode;
+  el.workspacePath.textContent = workspace.shortPath || "";
+  el.detailWorkspace.disabled = !workspace.copyPath;
+  el.detailWorkspace.title = workspace.copyPath ? `${workspace.copyPath}\n点击复制路径` : "";
+}
+
 function renderSnapshot(snap: Snapshot) {
   if (viewScope === "all" && boundSessionId && !snap.activeSessionId && snap.counts && currentSnapshot?.counts) {
     snap = {
@@ -630,6 +771,8 @@ function renderSnapshot(snap: Snapshot) {
     };
   }
   currentSnapshot = snap;
+  renderQuota(snap.quota);
+  renderUpdate(snap);
   applyMarkdownSettings(snap.settings);
   syncMarkdownUi();
   sessionDirectory = snap.sessions;
@@ -708,9 +851,9 @@ function renderSnapshot(snap: Snapshot) {
           </div>
           <div class="badges">
             <span class="badge board-role">${escapeHtml(j.agentName)}</span>
-            ${j.worktreePath ? '<span class="badge meta">worktree</span>' : ""}
             <span class="badge meta">${escapeHtml(j.model)} · ${escapeHtml(j.reasoningEffort)}</span>
             <span class="badge meta">${escapeHtml(j.sandbox)}</span>
+            ${workspaceBadge(j.workspace)}
             ${whipBadge}
             <span class="badge meta">${escapeHtml(dur)}</span>
           </div>
@@ -749,6 +892,7 @@ function renderSnapshot(snap: Snapshot) {
   el.detailTitle.textContent = detail.title;
   el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
   el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
+  renderDetailWorkspace(detail.workspace, switchedJob);
 
   if (switchedJob) {
     resetDetailContent();
@@ -1377,6 +1521,110 @@ for (const button of markdownButtons) {
 el.btnRefresh.addEventListener("click", () => void fetchSnapshot(false));
 el.btnRefreshDiff.addEventListener("click", () => void fetchSnapshot(true));
 
+el.quotaStrip.addEventListener("click", async () => {
+  el.quotaStrip.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_refresh_quota", {
+      ...scopeArgs(),
+      selected_job_id: selectedJobId ?? undefined,
+    });
+    if (res?.isError) {
+      showToast(el.markdownStatus, res.content?.[0]?.text || "刷新 Codex 额度失败", true);
+    }
+  } catch {
+    showToast(el.markdownStatus, "刷新 Codex 额度失败", true);
+  } finally {
+    el.quotaStrip.disabled = false;
+  }
+});
+
+el.btnUpdateOpen.addEventListener("click", async () => {
+  const url = currentSnapshot?.update?.availableUpdate?.releaseUrl;
+  if (!url) return;
+  try {
+    if (typeof app.openLink === "function" && app.getHostCapabilities()?.openLinks) {
+      const res = await app.openLink({ url });
+      if (!res?.isError) {
+        el.updateLink.hidden = true;
+        return;
+      }
+    }
+  } catch {
+    // Hosts may reject external links from the sidebar.
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast(el.markdownStatus, "已复制新版链接");
+  } catch {
+    if (currentSnapshot?.update?.availableUpdate?.releaseUrl !== url) return;
+    el.updateLink.value = url;
+    el.updateLink.hidden = false;
+    el.updateLink.focus();
+    el.updateLink.select();
+    showToast(el.markdownStatus, "请按 Ctrl+C 复制新版链接");
+  }
+});
+
+el.btnUpdateDismiss.addEventListener("click", async () => {
+  const version = currentSnapshot?.update?.availableUpdate?.version;
+  if (!version) return;
+  el.btnUpdateDismiss.disabled = true;
+  try {
+    const res = await mutateSnapshot("app_dismiss_update", {
+      ...scopeArgs(),
+      selected_job_id: selectedJobId ?? undefined,
+      version,
+    });
+    if (res?.isError) {
+      showToast(el.markdownStatus, res.content?.[0]?.text || "忽略新版失败", true);
+    }
+  } catch {
+    showToast(el.markdownStatus, "忽略新版失败", true);
+  } finally {
+    el.btnUpdateDismiss.disabled = false;
+  }
+});
+
+el.detailWorkspace.addEventListener("click", async () => {
+  const copyPath = renderedWorkspace?.copyPath;
+  const jobId = renderedJobId;
+  if (!copyPath || !jobId) return;
+  try {
+    await navigator.clipboard.writeText(copyPath);
+    showToast(el.markdownStatus, "已复制工作区路径");
+  } catch {
+    if (renderedJobId !== jobId || renderedWorkspace?.copyPath !== copyPath) return;
+    let copied = false;
+    const ta = document.createElement("textarea");
+    ta.value = copyPath;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    try {
+      ta.focus();
+      ta.select();
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    } finally {
+      ta.remove();
+    }
+    if (copied) {
+      showToast(el.markdownStatus, "已复制工作区路径");
+    } else {
+      el.workspacePath.textContent = copyPath;
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el.workspacePath);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      showToast(el.markdownStatus, "请按 Ctrl+C 复制路径");
+    }
+  }
+});
+
 el.btnEngine.addEventListener("click", async () => {
   const showModelToast = (message: string, isError = false) => {
     const saveToastVisible = activeView === "jobs" && !settingsCollapsed;
@@ -1564,6 +1812,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init() {
+  renderUpdate(null);
   await app.connect();
   applyHostTheme(app.getHostContext());
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
@@ -1577,6 +1826,7 @@ async function init() {
   syncMarkdownUi();
   updateClearHistoryButton();
   initialized = true;
+  el.quotaStrip.disabled = false;
   await fetchSnapshot(false);
 }
 

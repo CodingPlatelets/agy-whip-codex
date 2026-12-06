@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
+const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 
 const entry = path.join(root, "src", "ui", "app.ts");
 const options = {
@@ -15,6 +16,7 @@ const options = {
   minify: true,
   write: false,
   logLevel: "silent",
+  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
 };
 
 let result;

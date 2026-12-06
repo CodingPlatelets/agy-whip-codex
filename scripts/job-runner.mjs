@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { CodexAppServerClient, prepareWorktree } from "../src/codex-runtime.mjs";
 import { addJobEvent, createJobStore, finishJobRecord, loadJson } from "../src/job-store.mjs";
+import { normalizeRateLimitsPayload } from "../src/rate-limits.mjs";
 
 const RUNNER_INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -95,7 +96,28 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
   let escalationTimer;
   let shutdown;
   let resolveStopped;
+  let pendingRateLimits;
   const stopped = new Promise((resolve) => { resolveStopped = resolve; });
+
+  function onRateLimits(raw) {
+    const normalized = normalizeRateLimitsPayload(raw, { isPartial: true });
+    if (normalized.status !== "ok") return;
+    if (pendingRateLimits) {
+      Object.assign(pendingRateLimits.bucket, normalized.bucket);
+      return;
+    }
+    pendingRateLimits = normalized;
+    queueMicrotask(() => {
+      const observation = pendingRateLimits;
+      pendingRateLimits = undefined;
+      try {
+        // Uncontended writes only, so quota telemetry cannot delay runner teardown on a lock.
+        store.commitRateLimitsObservation({ normalized: observation }, { lockWaitMs: 0 });
+      } catch {
+        // Quota telemetry is best effort.
+      }
+    });
+  }
 
   function flushProgress() {
     if (finalized || shutdown) return;
@@ -267,6 +289,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       dataDir: store.DATA_DIR,
       onEvent,
       onProgress,
+      onRateLimits,
       onModelsDiscovered(models, sourceKey) {
         try {
           store.saveCachedModels(models, sourceKey);

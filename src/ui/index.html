@@ -247,6 +247,83 @@
       cursor: progress;
     }
 
+    .status-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 2px 8px;
+      min-height: 18px;
+      margin-top: -14px;
+      padding-inline: 4px;
+      color: var(--ink-3);
+      font-size: 11px;
+      line-height: 1.2;
+    }
+    #quota-strip, #update-slot, .quota-window {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    #quota-strip {
+      flex-wrap: wrap;
+      column-gap: 8px;
+      padding: 0;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+    }
+    #quota-strip:hover:not(:disabled) { background: transparent; }
+    .quota-window { white-space: nowrap; }
+    .quota-window.low { color: var(--warn); }
+    .quota-window.critical { color: var(--err); }
+    .quota-bar {
+      width: 24px;
+      height: 3px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      overflow: hidden;
+    }
+    .quota-fill {
+      display: block;
+      height: 100%;
+      border-radius: inherit;
+      background: currentColor;
+      opacity: 0.38;
+    }
+    #update-slot {
+      flex-wrap: wrap;
+      margin-inline-start: auto;
+      justify-content: flex-end;
+      min-width: 0;
+    }
+    #version-text {
+      font: 10.5px var(--mono);
+      opacity: 0.72;
+    }
+    #btn-update-open, #btn-update-dismiss { font-size: inherit; }
+    #btn-update-open {
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    #btn-update-open:hover:not(:disabled) {
+      background: var(--accent-hover);
+      color: var(--accent);
+    }
+    #btn-update-dismiss { color: inherit; padding: 2px 4px; }
+    #update-link {
+      width: 100%;
+      padding: 2px 4px;
+      color: inherit;
+      background: var(--surface);
+      border: 1px solid var(--surface-subtle);
+      border-radius: var(--radius-sm);
+      font: 11px var(--mono);
+    }
+
     button.primary {
       background: var(--btn-primary-bg);
       color: var(--btn-primary-fg);
@@ -560,6 +637,28 @@
       color: var(--ink-2);
       font-family: var(--mono);
     }
+    .badge.meta.badge-wt, .badge.meta.badge-ws {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--ink-3);
+    }
+
+    .detail-workspace {
+      align-self: flex-start;
+      max-width: 100%;
+      margin-top: -12px;
+      padding: 0;
+      overflow: hidden;
+      text-align: left;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ink-3);
+      font: 11px var(--mono);
+    }
+    .detail-workspace:hover:not(:disabled) { background: transparent; }
+    .detail-workspace:disabled { opacity: 1; cursor: default; }
+    #workspace-path { user-select: text; }
 
     .tabs-bar {
       display: flex;
@@ -886,6 +985,16 @@
       </div>
     </header>
 
+    <div class="status-strip">
+      <button type="button" id="quota-strip" title="点击刷新 Codex 剩余额度" disabled>额度 --</button>
+      <div id="update-slot">
+        <span id="version-text"></span>
+        <button type="button" id="btn-update-open" hidden></button>
+        <button type="button" id="btn-update-dismiss" title="忽略此版本" aria-label="忽略此版本" hidden>×</button>
+        <input id="update-link" type="text" readonly aria-label="新版发布链接" hidden />
+      </div>
+    </div>
+
     <nav class="seg view-switcher" aria-label="监工视图">
       <button type="button" class="active" id="view-jobs" aria-pressed="true" aria-controls="jobs-view">任务监控</button>
       <button type="button" id="view-board" aria-pressed="false" aria-controls="board-view">协作黑板</button>
@@ -961,6 +1070,9 @@
         <span class="section-title" id="detail-title">任务详情</span>
         <span class="section-meta" id="detail-meta"></span>
       </div>
+      <button type="button" class="detail-workspace" id="detail-workspace" hidden>
+        <span id="workspace-mode"></span><span id="workspace-path"></span>
+      </button>
 
       <div class="tabs-bar">
         <div class="tabs" role="tablist">

@@ -542,8 +542,21 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function rateLimitsUnsupported(error) {
+  if (error?.code === -32601) return true;
+  const message = errorMessage(error);
+  if (/\b(?:method not found|unknown method|unsupported method|unrecognized method|rate limits? (?:is |are )?(?:unsupported|not supported))\b/i.test(message)) return true;
+  if (/\b(?:chatgpt auth(?:entication)? required|authentication required to read rate limits?)\b/i.test(message)) return true;
+  const accountMode = /\b(?:plan|subscription|api[ -]?key|chatgpt)\b/i;
+  const unsupported = /\b(?:unsupported|not supported|only (?:available|supported)|requires? chatgpt)\b/i;
+  return accountMode.test(message) && unsupported.test(message);
+}
+
 class CodexAppServerClient {
-  constructor({ version = "1.5.3", pluginRoot = DEFAULT_PLUGIN_ROOT, dataDir, onEvent, onProgress, onModelsDiscovered, onFinalize } = {}) {
+  constructor({
+    version = "0.0.0", pluginRoot = DEFAULT_PLUGIN_ROOT, dataDir,
+    onEvent, onProgress, onModelsDiscovered, onRateLimits = null, onFinalize,
+  } = {}) {
     this.version = version;
     this.pluginRoot = pluginRoot;
     this.dataDir = path.resolve(dataDir || process.env.PLUGIN_DATA ||
@@ -551,6 +564,7 @@ class CodexAppServerClient {
     this.onEvent = onEvent;
     this.onProgress = onProgress;
     this.onModelsDiscovered = onModelsDiscovered;
+    this.onRateLimits = onRateLimits;
     this.onFinalize = onFinalize;
     this.conn = null;
     this.generation = 0;
@@ -759,19 +773,51 @@ class CodexAppServerClient {
 
   async probeModels({ timeoutMs = 15_000 } = {}) {
     if (this.activeJob || this.conn || this.connectPromise) throw new Error("Model probing requires an idle client.");
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError("Invalid model probe timeout.");
+    const { models, modelsError, userAgent, sourceKey } = await this.probeMetadata({ timeoutMs });
+    if (modelsError) throw modelsError;
+    return { models, userAgent, sourceKey };
+  }
+
+  async probeMetadata({ timeoutMs = 15_000, quotaTimeoutMs = 5_000, includeModels = true } = {}) {
+    if (this.activeJob || this.conn || this.connectPromise) throw new Error("Metadata probing requires an idle client.");
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(quotaTimeoutMs) || quotaTimeoutMs <= 0) {
+      throw new RangeError("Invalid metadata probe timeout.");
+    }
     let timer;
     try {
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError("Invalid model probe timeout.");
-      const probe = (async () => {
-        const conn = await this.ensureConnected({ discoverModels: false });
-        const models = await this.refreshModelsOn(conn, timeoutMs);
-        return { models, userAgent: conn.userAgent, sourceKey: conn.sourceKey };
-      })();
-      return await Promise.race([probe, new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("codex app-server 模型探测超时")), timeoutMs);
-      })]);
+      let conn;
+      try {
+        const connectBudget = includeModels ? timeoutMs : Math.min(timeoutMs, quotaTimeoutMs);
+        conn = await Promise.race([
+          this.ensureConnected({ discoverModels: false }),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("codex app-server metadata connection timed out")), connectBudget);
+          }),
+        ]);
+      } catch (error) {
+        return {
+          models: undefined, modelsError: error, rateLimitsRaw: undefined, rateLimitsError: error,
+          rateLimitsUnsupported: false, userAgent: undefined, sourceKey: undefined,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const [models, rateLimits] = await Promise.allSettled([
+        includeModels ? this.refreshModelsOn(conn, timeoutMs) : Promise.resolve(undefined),
+        this.sendRequestOn(conn, "account/rateLimits/read", {}, Math.min(timeoutMs, quotaTimeoutMs)),
+      ]);
+      return {
+        models: models.value,
+        modelsError: models.reason,
+        rateLimitsRaw: rateLimits.value,
+        rateLimitsError: rateLimits.reason,
+        rateLimitsUnsupported: rateLimits.status === "rejected" && rateLimitsUnsupported(rateLimits.reason),
+        userAgent: conn.userAgent,
+        sourceKey: conn.sourceKey,
+      };
     } finally {
-      clearTimeout(timer);
       await this.dispose();
     }
   }
@@ -817,7 +863,9 @@ class CodexAppServerClient {
           clearTimeout(entry.timer);
           conn.pending.delete(msg.id);
           if (msg.error) {
-            entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+            const error = new Error(msg.error.message || JSON.stringify(msg.error));
+            error.code = msg.error.code;
+            entry.reject(error);
           } else {
             try {
               entry.resolve(entry.onResult ? entry.onResult(msg.result) : msg.result);
@@ -863,6 +911,14 @@ class CodexAppServerClient {
   }
 
   handleNotification(conn, method, params, bytes = 0) {
+    if (method === "account/rateLimits/updated") {
+      try {
+        Promise.resolve(this.onRateLimits?.(params)).catch(() => {});
+      } catch {
+        // Quota telemetry must not affect the connection or a turn.
+      }
+      return;
+    }
     if (!TURN_EVENT_METHODS.has(method)) return;
     const threadId = params.threadId || params.thread?.id;
     const turnId = params.turnId || params.turn?.id;

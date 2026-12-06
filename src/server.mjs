@@ -21,6 +21,9 @@ import {
   isPidAlive, ownerPid, sliceResponseText, snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, worktreeGit } from "./codex-runtime.mjs";
+import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
+import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
+import { formatJobWorkspace } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -45,12 +48,22 @@ const store = createJobStore({
 });
 const { DATA_DIR, WORKTREES_DIR } = store;
 const APP_URI = "ui://codex-overseer/monitor.html";
-const VERSION = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8")).version;
+const PKG_MANIFEST = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
+const VERSION = PKG_MANIFEST.version;
+const updateChecker = createUpdateChecker({
+  dataDir: DATA_DIR,
+  instanceId: INSTANCE_ID,
+  currentVersion: VERSION,
+  repoSlug: parseGithubRepoSlug(PKG_MANIFEST.repository?.url),
+});
 const RECONCILE_INTERVAL_MS = 4_000;
+const QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000;
+const QUOTA_AUTO_MIN_INTERVAL_MS = 60_000;
+const QUOTA_UNSUPPORTED_RECHECK_MS = 30 * 60_000;
+const QUOTA_RETRY_COOLDOWN_MS = 15_000;
 
 let nextReconcileAt = 0;
-let modelProbeInFlight;
-let activeProbeClient;
+let metadataProbeInFlight;
 let lastEngineError;
 
 function reconcileIfNeeded(jobs = store.loadJobs()) {
@@ -171,35 +184,110 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
 
 function engineSnapshot(jobs) {
   return {
-    state: modelProbeInFlight ? "starting" : lastEngineError ? "error" : "idle",
+    state: metadataProbeInFlight?.updateModels ? "starting" : lastEngineError ? "error" : "idle",
     runningJobs: jobs.filter((job) => job.status === "running").length,
     lastError: lastEngineError,
   };
 }
 
-function refreshModels() {
-  if (modelProbeInFlight) return modelProbeInFlight;
-  const probeClient = new CodexAppServerClient({ dataDir: DATA_DIR, pluginRoot: PLUGIN_ROOT, version: VERSION });
-  activeProbeClient = probeClient;
-  modelProbeInFlight = (async () => {
-    try {
-      const { models, sourceKey } = await probeClient.probeModels();
-      if (activeProbeClient !== probeClient) return "模型刷新已取消";
-      store.saveCachedModels(models, sourceKey);
-      lastEngineError = undefined;
-    } catch (error) {
-      if (activeProbeClient !== probeClient) return "模型刷新已取消";
-      lastEngineError = error.message;
-      return lastEngineError;
-    } finally {
-      await probeClient.dispose();
-      if (activeProbeClient === probeClient) {
-        activeProbeClient = undefined;
-        modelProbeInFlight = undefined;
+function saveProbedRateLimits(res, order) {
+  if (order === undefined) return "刷新 Codex 额度失败";
+  const nowMs = Date.now();
+  let unsupported = Boolean(res.rateLimitsUnsupported);
+  try {
+    if (res.rateLimitsRaw != null) {
+      const normalized = normalizeRateLimitsPayload(res.rateLimitsRaw, { observedAtMs: nowMs, isPartial: false });
+      if (normalized.status === "ok") {
+        store.commitRateLimitsObservation({ order, normalized, nowMs });
+        return;
       }
+      unsupported ||= normalized.status === "unsupported";
     }
-  })();
-  return modelProbeInFlight;
+  } catch (error) {
+    process.emitWarning(`Could not save Codex quota (${error.code || error.name}).`);
+  }
+  try {
+    store.recordRateLimitsFailure({ order, nowMs, unsupported, cooldownMs: QUOTA_RETRY_COOLDOWN_MS });
+  } catch (error) {
+    process.emitWarning(`Could not record Codex quota failure (${error.code || error.name}).`);
+  }
+  return unsupported ? "Codex 额度不可用" : "刷新 Codex 额度失败";
+}
+
+function runMetadataProbe({ bypassCooldown = false, updateModels = true } = {}) {
+  if (metadataProbeInFlight) {
+    if (!updateModels || metadataProbeInFlight.includeModels) {
+      metadataProbeInFlight.updateModels ||= updateModels;
+      return metadataProbeInFlight.promise;
+    }
+    return metadataProbeInFlight.promise.then(() => runMetadataProbe({ bypassCooldown, updateModels }));
+  }
+  if (!bypassCooldown && Date.now() < store.loadRateLimits().refresh.nextAttemptAtMs) {
+    return Promise.resolve({ quotaError: "额度刷新暂缓，请稍后重试" });
+  }
+  const client = new CodexAppServerClient({
+    clientVersion: VERSION, version: VERSION, dataDir: DATA_DIR, pluginRoot: PLUGIN_ROOT,
+  });
+  const flight = { client, updateModels, includeModels: updateModels };
+  metadataProbeInFlight = flight;
+  flight.promise = new Promise((resolve) => setImmediate(resolve)).then(async () => {
+    const cancelled = { modelsError: "模型刷新已取消", quotaError: "额度刷新已取消" };
+    try {
+      if (metadataProbeInFlight !== flight) return cancelled;
+      let order;
+      try {
+        order = store.reserveRateLimitsOrder();
+      } catch (error) {
+        process.emitWarning(`Could not reserve Codex quota order (${error.code || error.name}).`);
+      }
+      let res;
+      try {
+        res = await client.probeMetadata({ timeoutMs: 15_000, quotaTimeoutMs: 5_000, includeModels: flight.includeModels });
+      } catch (error) {
+        res = { modelsError: error };
+      }
+      if (metadataProbeInFlight !== flight) return cancelled;
+      const quotaError = saveProbedRateLimits(res, order);
+
+      if (flight.updateModels) {
+        try {
+          if (!res.models?.length) throw res.modelsError || new Error("Codex 未返回可用模型");
+          store.saveCachedModels(res.models, res.sourceKey);
+          lastEngineError = undefined;
+        } catch (error) {
+          lastEngineError = error?.message || String(error);
+        }
+      }
+      return { modelsError: flight.updateModels ? lastEngineError : undefined, quotaError };
+    } finally {
+      if (metadataProbeInFlight === flight) metadataProbeInFlight = undefined;
+    }
+  });
+  return flight.promise;
+}
+
+function maybeScheduleQuotaRefresh(allJobs, nowMs = Date.now()) {
+  if (metadataProbeInFlight || allJobs.some((job) => job.status === "running")) return;
+  const record = store.loadRateLimits();
+  const quota = buildQuotaView(record, nowMs);
+  const { lastAttemptAtMs, lastSuccessAtMs, nextAttemptAtMs } = record.refresh;
+  if (nowMs < nextAttemptAtMs) return;
+  if (lastAttemptAtMs !== null && nowMs - lastAttemptAtMs < QUOTA_AUTO_MIN_INTERVAL_MS) return;
+  if (quota.status === "unsupported") {
+    if (lastAttemptAtMs === null || nowMs - lastAttemptAtMs >= QUOTA_UNSUPPORTED_RECHECK_MS) {
+      void runMetadataProbe({ updateModels: false }).catch((error) => {
+        process.emitWarning(`Could not refresh Codex quota (${error.code || error.name}).`);
+      });
+    }
+    return;
+  }
+  if ((!quota.primary && !quota.secondary && !quota.credits) ||
+      lastSuccessAtMs === null || nowMs - lastSuccessAtMs > QUOTA_REFRESH_INTERVAL_MS ||
+      quota.primary?.resetPassed || quota.secondary?.resetPassed) {
+    void runMetadataProbe({ updateModels: false }).catch((error) => {
+      process.emitWarning(`Could not refresh Codex quota (${error.code || error.name}).`);
+    });
+  }
 }
 
 function extractSessionId(explicitSessionId, extra) {
@@ -284,8 +372,8 @@ function buildSessionDirectory(allJobs) {
 }
 
 // Full snapshot for app-only sidebar polling with on-demand git and turn details.
-async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, includePrompts = false, includeResponses = false) {
-  const allJobs = reconcileIfNeeded();
+async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
+  { includePrompts = false, includeResponses = false, allJobs = reconcileIfNeeded() } = {}) {
   const sessionJobs = sessionId ? allJobs.filter((job) => job.sessionId === sessionId) : [];
   const effectiveScope = scope === "session" ? "session" : "all";
   const scopedJobs = effectiveScope === "session" ? sessionJobs : allJobs;
@@ -297,12 +385,14 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, inc
   let selectedJob = null;
 
   if (target) {
+    const targetWorkspace = formatJobWorkspace(target, { includePaths: true });
     let liveWorktreeDiff = null;
-    if (refreshGit && target.cwd && (!target.originRepoRoot || target.worktreePath)) {
-      liveWorktreeDiff = await collectGitInfo(target.cwd, target.worktreeBase);
+    if (refreshGit && (targetWorkspace.kind === "direct" || targetWorkspace.kind === "worktree")) {
+      liveWorktreeDiff = await collectGitInfo(targetWorkspace.copyPath, target.worktreeBase);
     }
     selectedJob = {
       ...summarizeJob(target),
+      workspace: targetWorkspace,
       events: target.events.slice(-150),
       promptCount: target.prompts.length,
       ...(includePrompts ? { prompts: target.prompts } : {}),
@@ -314,7 +404,11 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, inc
     };
   }
 
+  const settings = store.refreshSettings();
   return {
+    version: VERSION,
+    quota: buildQuotaView(store.loadRateLimits(), Date.now()),
+    update: updateChecker.getUpdateView({ dismissedVersion: settings.dismissedUpdateVersion }),
     engine: engineSnapshot(allJobs),
     activeSessionId: sessionId,
     scope: effectiveScope,
@@ -324,10 +418,21 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, inc
     },
     sessions: buildSessionDirectory(allJobs),
     models: store.loadCachedModels(),
-    settings: store.refreshSettings(),
-    jobs: scopedJobs.slice(0, 40).map((j) => sessionId && j.sessionId === sessionId
-      ? summarizeJob(j)
-      : { ...summarizeJob(j, false), error: undefined }),
+    settings,
+    jobs: scopedJobs.slice(0, 40).map((job) => {
+      const isCurrentSession = Boolean(sessionId && job.sessionId === sessionId);
+      const includePaths = isCurrentSession || !job.sessionId;
+      const workspace = formatJobWorkspace(job, { includePaths });
+      const summary = summarizeJob(job, isCurrentSession);
+      if (!isCurrentSession) delete summary.error;
+      if (!includePaths) {
+        delete summary.cwd;
+        delete summary.worktreePath;
+        delete summary.originRepoRoot;
+      }
+      const canDelete = job.status !== "running" && !job.worktreePath;
+      return { ...summary, workspace, canDelete };
+    }),
     selectedJob,
     board: sessionId ? readBoard(DATA_DIR, sessionId) : null,
     boardAgentNames: [...new Set(sessionJobs.map((j) => j.agentName))],
@@ -934,6 +1039,11 @@ server.registerTool("board_clear", {
 // ================= App-only hidden tools =================
 const APP_ONLY_META = { ui: { visibility: ["app"] } };
 const SCOPE_ENUM = z.enum(["session", "all"]);
+const APP_SNAPSHOT_SELECTION = {
+  selected_job_id: z.string().optional(),
+  scope: SCOPE_ENUM.optional(),
+  session_id: SESSION_ID_SCHEMA,
+};
 
 server.registerTool("app_board_post", {
   description: "Post a user message to the bound conversation.",
@@ -992,17 +1102,53 @@ server.registerTool(
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
+    const allJobs = reconcileIfNeeded();
     const snap = await buildAppSnapshot(
       args?.job_id,
       Boolean(args?.refresh_git),
       args.scope ?? "session",
       sid,
-      Boolean(args?.include_prompts),
-      Boolean(args?.include_responses)
+      { allJobs, includePrompts: args.include_prompts, includeResponses: args.include_responses }
     );
+    maybeScheduleQuotaRefresh(allJobs);
+    updateChecker.maybeScheduleCheck();
     return { content: [{ type: "text", text: "ok" }], structuredContent: snap };
   }
 );
+
+server.registerTool("app_refresh_quota", {
+  title: "App Refresh Quota",
+  description: "Refresh Codex account quota for the sidebar.",
+  inputSchema: APP_SNAPSHOT_SELECTION,
+  _meta: APP_ONLY_META,
+}, async (args, extra) => {
+  const sid = appSessionId(args, extra);
+  const { quotaError } = await runMetadataProbe({ updateModels: false });
+  const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope ?? (sid ? "session" : "all"), sid);
+  return { ...textResult(quotaError || "ok", Boolean(quotaError)), structuredContent: snap };
+});
+
+server.registerTool("app_dismiss_update", {
+  title: "App Dismiss Update",
+  description: "Dismiss the indicated release if it is still available.",
+  inputSchema: { version: z.string().min(1), ...APP_SNAPSHOT_SELECTION },
+  _meta: APP_ONLY_META,
+}, async (args, extra) => {
+  const sid = appSessionId(args, extra);
+  const matchesAvailableUpdate = ({ dismissedUpdateVersion }) =>
+    updateChecker.getUpdateView({ dismissedVersion: dismissedUpdateVersion }).availableUpdate?.version === args.version;
+  if (matchesAvailableUpdate(store.refreshSettings())) {
+    try {
+      store.updateSettingsLocked((next) => {
+        if (matchesAvailableUpdate(next)) next.dismissedUpdateVersion = args.version;
+      });
+    } catch (error) {
+      return textResult(`保存更新设置失败: ${error.message}`, true);
+    }
+  }
+  const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope ?? (sid ? "session" : "all"), sid);
+  return { ...textResult("ok"), structuredContent: snap };
+});
 
 server.registerTool(
   "app_update_settings",
@@ -1074,12 +1220,10 @@ server.registerTool(
   "app_control_engine",
   {
     title: "App Control Engine",
-    description: "Refresh the model catalog with a one-shot Codex app-server. Legacy start and restart refresh the catalog. Stop cancels an active refresh.",
+    description: "Refresh the model catalog and account quota with a one-shot Codex app-server. Legacy start and restart refresh the catalog. Stop cancels an active refresh.",
     inputSchema: {
       action: z.enum(["refresh_models", "start", "stop", "restart"]),
-      selected_job_id: z.string().optional(),
-      scope: SCOPE_ENUM.optional(),
-      session_id: SESSION_ID_SCHEMA,
+      ...APP_SNAPSHOT_SELECTION,
     },
     _meta: APP_ONLY_META,
   },
@@ -1087,12 +1231,11 @@ server.registerTool(
     const sid = appSessionId(args, extra);
     let error;
     if (args.action === "stop") {
-      activeProbeClient?.dispose("已在侧边栏取消模型刷新", true);
-      activeProbeClient = undefined;
-      modelProbeInFlight = undefined;
+      metadataProbeInFlight?.client.dispose("已在侧边栏取消刷新", true);
+      metadataProbeInFlight = undefined;
       lastEngineError = undefined;
     } else {
-      error = await refreshModels();
+      ({ modelsError: error } = await runMetadataProbe({ bypassCooldown: true, updateModels: true }));
     }
     const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
     return { ...textResult(error || "ok", Boolean(error)), structuredContent: snap };
@@ -1192,7 +1335,7 @@ server.registerTool(
 
 const shutdown = (reason) => {
   try {
-    activeProbeClient?.dispose(reason, true);
+    metadataProbeInFlight?.client.dispose(reason, true);
   } finally {
     process.exit(0);
   }
