@@ -35,7 +35,7 @@ try {
         }));
         builder.onLoad({ filter: /.*/, namespace: "node-file" }, ({ path: file }) => ({
           contents: fs.readFileSync(file, "utf8"),
-          loader: file.endsWith(".json") ? "json" : "js",
+          loader: file.endsWith(".ts") ? "ts" : file.endsWith(".json") ? "json" : "js",
         }));
       },
     }],

@@ -1,5 +1,8 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
+import { fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
+import { escapeHtml } from "./html.ts";
+import { setRichText } from "./markdown.ts";
 
 type DragonSpeakLevel = "L0" | "L1" | "L2" | "L3";
 
@@ -10,6 +13,7 @@ interface Settings {
   approvalPolicy: string;
   maxWaitSeconds: number;
   dragonSpeakLevel: DragonSpeakLevel;
+  renderMarkdown: boolean;
   revision?: number;
 }
 
@@ -48,6 +52,16 @@ interface ChangedFile {
 
 type JobStatus = "running" | "completed" | "failed" | "aborted";
 
+interface JobResponse extends JobPrompt {
+  status?: JobStatus;
+  error?: string;
+}
+
+interface RenderedTurns {
+  turns: JobResponse[];
+  markdown: boolean;
+}
+
 interface JobSummary {
   jobId: string;
   sessionId?: string;
@@ -71,8 +85,8 @@ interface JobSummary {
 
 interface JobDetail extends JobSummary {
   events: JobEvent[];
-  prompts: JobPrompt[];
-  lastResponse?: string;
+  prompts?: JobPrompt[];
+  responses?: JobResponse[];
   diffStat?: string;
   diffText?: string;
   changedFiles?: ChangedFile[];
@@ -172,12 +186,21 @@ let selectedJobId: string | null = null;
 let renderedJobId: string | null = null;
 type DetailTab = "events" | "response" | "diff" | "prompts";
 let activeTab: DetailTab = "events";
-let renderedPrompts: JobPrompt[] | null = null;
+let renderedPrompts: RenderedTurns | null = null;
+let renderedResponses: RenderedTurns | null = null;
+let renderedDiff: { prefix: string; text?: string; stat?: string } | null = null;
+let renderedBoardSignature: string | null = null;
 let promptScrollTop = 0;
+let responseScrollTop = 0;
+let diffScrollTop = 0;
+let diffScrollLeft = 0;
 let settingsCollapsed = false;
 let settingsRevision = 0;
 let savedRevision = 0;
 let confirmedSettingsRevision = -1;
+let confirmedMarkdownRevision = -1;
+let confirmedMarkdown = true;
+let markdownMutationInFlight: boolean | null = null;
 let dragonMutationInFlight: DragonSpeakLevel | null = null;
 let attachedPillLevel: DragonSpeakLevel | null = null;
 let viewSeq = 0;
@@ -226,6 +249,7 @@ const el = {
   boardCancel: document.getElementById("btn-board-cancel") as HTMLButtonElement,
   boardConfirm: document.getElementById("btn-board-confirm") as HTMLButtonElement,
   boardToast: document.getElementById("board-toast")!,
+  markdownStatus: document.getElementById("markdown-status")!,
   settingsToggle: document.getElementById("settings-toggle") as HTMLButtonElement,
   settingsSummary: document.getElementById("settings-summary")!,
   settingsBody: document.getElementById("settings-body")!,
@@ -245,6 +269,7 @@ const el = {
   detailMeta: document.getElementById("detail-meta")!,
   detailThread: document.getElementById("detail-thread")!,
   btnRefreshDiff: document.getElementById("btn-refresh-diff") as HTMLButtonElement,
+  detailMarkdown: document.getElementById("detail-markdown")!,
   tabEvents: document.getElementById("tab-events")!,
   tabResponse: document.getElementById("tab-response")!,
   tabPrompts: document.getElementById("tab-prompts")!,
@@ -266,8 +291,10 @@ let draftSettings: Settings = {
   approvalPolicy: "never",
   maxWaitSeconds: 25,
   dragonSpeakLevel: "L0",
+  renderMarkdown: true,
 };
 const dragonButtons = el.dragonSeg.querySelectorAll<HTMLButtonElement>("button");
+const markdownButtons = document.querySelectorAll<HTMLButtonElement>("button[data-markdown]");
 
 function isSettingsDirty(): boolean {
   return settingsRevision !== savedRevision;
@@ -302,14 +329,6 @@ function statusLabel(status: JobStatus): string {
     case "aborted":
       return "已中止";
   }
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 function showToast(node: HTMLElement, msg: string, isErr = false) {
@@ -415,6 +434,35 @@ function syncDragonSpeakUi() {
   }
 }
 
+function markdownEnabled(): boolean {
+  return markdownMutationInFlight ?? confirmedMarkdown;
+}
+
+function applyMarkdownSettings(settings: Settings) {
+  const revision = settings.revision ?? 0;
+  if (revision >= confirmedMarkdownRevision) {
+    confirmedMarkdownRevision = revision;
+    confirmedMarkdown = settings.renderMarkdown !== false;
+  }
+}
+
+function syncMarkdownUi() {
+  const markdown = markdownEnabled();
+  for (const button of markdownButtons) {
+    const active = (button.dataset.markdown === "true") === markdown;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.setAttribute("aria-disabled", String(markdownMutationInFlight !== null));
+  }
+}
+
+function refreshMarkdownDisplay() {
+  syncMarkdownUi();
+  renderBoard(currentSnapshot);
+  if (renderedPrompts) renderTurnList("prompts", renderedPrompts.turns);
+  if (renderedResponses) renderTurnList("response", renderedResponses.turns);
+}
+
 function updateScopeUi(counts?: { session: number; all: number }) {
   el.scopePills.querySelectorAll<HTMLButtonElement>(".scope-btn").forEach((btn) => {
     const sc = btn.dataset.scope as "session" | "all";
@@ -469,14 +517,31 @@ function updateClearHistoryButton() {
 }
 
 function switchView(view: "jobs" | "board") {
+  const switchedView = view !== activeView;
+  if (switchedView && activeView === "jobs" && renderedJobId) {
+    if (activeTab === "response") responseScrollTop = el.tabResponse.scrollTop;
+    if (activeTab === "prompts") promptScrollTop = el.tabPrompts.scrollTop;
+    if (activeTab === "diff") {
+      diffScrollTop = el.diffContent.scrollTop;
+      diffScrollLeft = el.diffContent.scrollLeft;
+    }
+  }
   activeView = view;
   el.jobsView.hidden = view !== "jobs";
   el.boardView.hidden = view !== "board";
+  if (switchedView && view === "jobs") {
+    if (activeTab === "response") el.tabResponse.scrollTop = responseScrollTop;
+    if (activeTab === "prompts") el.tabPrompts.scrollTop = promptScrollTop;
+    if (activeTab === "diff") el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
+  }
   for (const [button, active] of [[el.viewJobs, view === "jobs"], [el.viewBoard, view === "board"]] as const) {
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   }
-  if (view === "board" && boundSessionId && initialized && !pendingMutations) void fetchSnapshot(false);
+  const needsSnapshot = view === "board"
+    ? Boolean(boundSessionId)
+    : switchedView && (activeTab === "prompts" || activeTab === "response");
+  if (needsSnapshot && initialized && !pendingMutations) void fetchSnapshot(false);
 }
 
 function renderBoard(snap: Snapshot | null) {
@@ -503,6 +568,11 @@ function renderBoard(snap: Snapshot | null) {
     buttonMarkup.set(el.boardTarget, options);
   }
 
+  const markdown = markdownEnabled();
+  const signature = JSON.stringify([board.sessionId, markdown, board.pins, board.messages]);
+  if (signature === renderedBoardSignature) return;
+  renderedBoardSignature = signature;
+
   const focusedUnpin = el.boardPins.contains(document.activeElement);
   setButtonList(el.boardPins, board.pins.map((pin) => `
     <article class="board-entry">
@@ -512,9 +582,12 @@ function renderBoard(snap: Snapshot | null) {
         <span class="board-meta">· ${escapeHtml(pin.updatedBy)}</span>
         <button type="button" class="soft" data-pin-key="${escapeHtml(pin.key)}" aria-label="取消置顶 ${escapeHtml(pin.title)}">取消置顶</button>
       </div>
-      <div class="board-text">${escapeHtml(pin.content)}</div>
+      <div class="board-text"></div>
     </article>`).join("") || '<p class="empty">暂无置顶契约</p>', "data-pin-key");
   if (focusedUnpin && !el.boardPins.contains(document.activeElement)) el.boardPinsHeading.focus({ preventScroll: true });
+  el.boardPins.querySelectorAll<HTMLElement>(".board-text").forEach((node, index) => {
+    setRichText(node, board.pins[index].content, markdown);
+  });
 
   const messages = board.messages.map((message) => {
     const type = BOARD_TYPES.has(message.type) ? message.type : "note";
@@ -526,13 +599,16 @@ function renderBoard(snap: Snapshot | null) {
         <span class="badge board-type ${type}">${type}</span>
         <time class="board-meta" datetime="${escapeHtml(message.ts)}">${escapeHtml(time.toLocaleString())}</time>
       </div>
-      <div class="board-text">${escapeHtml(message.body)}</div>
+      <div class="board-text"></div>
     </article>`;
   }).join("") || '<p class="empty">暂无留言</p>';
   if (buttonMarkup.get(el.boardMessages) !== messages) {
     el.boardMessages.innerHTML = messages;
     buttonMarkup.set(el.boardMessages, messages);
   }
+  el.boardMessages.querySelectorAll<HTMLElement>(".board-text").forEach((node, index) => {
+    setRichText(node, board.messages[index].body, markdown);
+  });
 }
 
 function renderSnapshot(snap: Snapshot) {
@@ -545,6 +621,8 @@ function renderSnapshot(snap: Snapshot) {
     };
   }
   currentSnapshot = snap;
+  applyMarkdownSettings(snap.settings);
+  syncMarkdownUi();
   sessionDirectory = snap.sessions;
   renderSessionPicker();
   renderBoard(snap);
@@ -651,6 +729,7 @@ function renderSnapshot(snap: Snapshot) {
   const detail = snap.selectedJob;
   if (!detail || (selectedJobId && detail.jobId !== selectedJobId)) {
     el.detailCard.style.display = "none";
+    if (renderedJobId) resetDetailContent();
     renderedJobId = null;
     return;
   }
@@ -667,6 +746,7 @@ function renderSnapshot(snap: Snapshot) {
   el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
 
   if (switchedJob) {
+    resetDetailContent();
     el.whipNote.value = whipDraftByJob.get(detail.jobId) || "";
     el.btnSendWhip.disabled = false;
   }
@@ -687,21 +767,14 @@ function renderSnapshot(snap: Snapshot) {
     }
   }
 
-  if (detail.error) {
-    el.tabResponse.textContent = `错误：${detail.error}\n\n${detail.lastResponse || ""}`.trim();
-  } else {
-    el.tabResponse.textContent = detail.lastResponse || "（Codex 尚未返回最终回复）";
-  }
-
-  if (detail.prompts !== undefined) {
-    renderPrompts(detail.prompts, switchedJob);
-  } else if (switchedJob) {
-    renderedPrompts = null;
-  }
+  const prompts = detail.prompts ?? renderedPrompts?.turns;
+  const responses = detail.responses ?? renderedResponses?.turns;
+  if (prompts) renderTurnList("prompts", prompts);
+  if (responses) renderTurnList("response", responses);
 
   const files = detail.changedFiles || [];
   const filesHtml = files.map((f) =>
-    `<button type="button" class="file-pill" data-uri="${escapeHtml(f.fileUri || "")}" title="点击打开文件">${escapeHtml(f.status)} ${escapeHtml(f.path)}</button>`
+    `<button type="button" class="file-pill ${fileStatusClass(f.status)}" data-uri="${escapeHtml(f.fileUri || "")}" title="点击打开文件">${escapeHtml(f.status)} ${escapeHtml(f.path)}</button>`
   ).join("");
   if (setButtonList(el.diffFiles, filesHtml, "data-uri")) {
     el.diffFiles.querySelectorAll<HTMLButtonElement>(".file-pill").forEach((pill) => {
@@ -725,53 +798,109 @@ function renderSnapshot(snap: Snapshot) {
       });
     });
   }
-  const diffPrefix = detail.isLiveWorktreeDiff ? "[当前工作区实时 Diff]\n" : "";
-  el.diffContent.textContent = detail.diffText || detail.diffStat
-    ? `${diffPrefix}${detail.diffText || detail.diffStat}`
-    : "（当前工作目录暂无 git diff 改动，或非 git 仓库）";
+  renderJobDiff(detail);
 
   el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
   el.btnDeleteJob.style.display = detailStatus === "running" || detail.worktreePath ? "none" : "inline-block";
   el.whipBox.style.display = canSendMessage && detail.threadId ? "flex" : "none";
 }
 
-function renderPrompts(prompts: JobPrompt[], switchedJob: boolean) {
-  const previous = renderedPrompts;
-  if (!switchedJob && previous && previous.length === prompts.length && prompts.every((prompt, index) => {
-    const prev = previous[index];
-    return prompt.whipCount === prev.whipCount && prompt.text === prev.text && prompt.ts === prev.ts;
+function resetDetailContent() {
+  renderedPrompts = renderedResponses = renderedDiff = null;
+  promptScrollTop = responseScrollTop = diffScrollTop = diffScrollLeft = 0;
+  for (const node of [el.tabPrompts, el.tabResponse, el.diffContent]) {
+    node.replaceChildren();
+    node.scrollTop = 0;
+  }
+  el.diffContent.scrollLeft = 0;
+}
+
+function renderJobDiff(detail: JobDetail) {
+  const prefix = detail.isLiveWorktreeDiff ? `${LIVE_DIFF_HEADER}\n` : "";
+  const { diffText: text, diffStat: stat } = detail;
+  if (renderedDiff?.prefix === prefix && renderedDiff.text === text && renderedDiff.stat === stat) return;
+  renderedDiff = { prefix, text, stat };
+  const visible = activeView === "jobs" && !el.tabDiff.hidden;
+  if (visible) {
+    diffScrollTop = el.diffContent.scrollTop;
+    diffScrollLeft = el.diffContent.scrollLeft;
+  }
+  const diff = text || stat;
+  el.diffContent.innerHTML = diff
+    ? `<div class="diff-lines">${renderDiff(prefix + diff)}</div>`
+    : '<div class="diff-empty">（当前工作目录暂无 git diff 改动，或非 git 仓库）</div>';
+  if (visible) el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
+}
+
+function renderTurnList(tab: "prompts" | "response", turns: JobResponse[]) {
+  const response = tab === "response";
+  const node = response ? el.tabResponse : el.tabPrompts;
+  const previous = response ? renderedResponses : renderedPrompts;
+  const markdown = markdownEnabled();
+  if (previous?.markdown === markdown && previous.turns.length === turns.length && turns.every((turn, index) => {
+    const prev = previous.turns[index];
+    return turn.whipCount === prev.whipCount && turn.text === prev.text && turn.ts === prev.ts &&
+      turn.status === prev.status && turn.error === prev.error;
   })) return;
 
-  if (switchedJob) promptScrollTop = 0;
-  else if (!el.tabPrompts.hidden) promptScrollTop = el.tabPrompts.scrollTop;
-
+  const visible = activeView === "jobs" && !node.hidden;
+  const scrollTop = visible ? node.scrollTop : response ? responseScrollTop : promptScrollTop;
+  const latest = turns.at(-1);
+  const previousLatest = previous?.turns.at(-1);
+  const followStream = visible && response && previousLatest && latest?.status === "running" &&
+    Boolean(latest.text) && (latest.whipCount !== previousLatest.whipCount || latest.text !== previousLatest.text) &&
+    node.scrollHeight - scrollTop - node.clientHeight < 40;
   const content = document.createDocumentFragment();
-  if (!prompts.length) {
+  if (!turns.length) {
     const hint = document.createElement("p");
     hint.className = "empty";
-    hint.textContent = "（该历史任务早于派活指令记录功能，暂无已保存的派活内容）";
+    hint.textContent = response ? "（Codex 尚未返回回复）" : "（该历史任务早于派活指令记录功能，暂无已保存的派活内容）";
     content.append(hint);
   }
-  for (const prompt of prompts) {
+  for (const turn of turns) {
     const entry = document.createElement("article");
     entry.className = "prompt-entry";
     const header = document.createElement("header");
     header.className = "prompt-header";
     const label = document.createElement("strong");
-    label.textContent = prompt.whipCount === 0 ? "初始派活" : `第 ${prompt.whipCount} 鞭返工`;
+    label.textContent = turn.whipCount === 0
+      ? (response ? "初始回复" : "初始派活")
+      : `第 ${turn.whipCount} 鞭${response ? "回复" : "返工"}`;
+    header.append(label);
+    const { status } = turn;
+    if (status === "running" || status === "failed" || status === "aborted") {
+      const badge = document.createElement("span");
+      badge.className = `badge ${status}`;
+      badge.textContent = statusLabel(status);
+      header.append(badge);
+    }
     const time = document.createElement("time");
-    time.dateTime = prompt.ts;
-    time.textContent = new Date(prompt.ts).toLocaleString();
-    header.append(label, time);
-    const body = document.createElement("p");
+    time.dateTime = turn.ts;
+    time.textContent = new Date(turn.ts).toLocaleString();
+    header.append(time);
+    entry.append(header);
+    if (turn.error) {
+      const error = document.createElement("div");
+      error.className = "response-error";
+      error.textContent = `错误：${turn.error}`;
+      entry.append(error);
+    }
+    const body = document.createElement("div");
     body.className = "prompt-text";
-    body.textContent = prompt.text;
-    entry.append(header, body);
+    setRichText(body, turn.text, markdown);
+    entry.append(body);
     content.append(entry);
   }
-  el.tabPrompts.replaceChildren(content);
-  if (!el.tabPrompts.hidden) el.tabPrompts.scrollTop = promptScrollTop;
-  renderedPrompts = prompts;
+  node.replaceChildren(content);
+  if (visible) node.scrollTop = followStream ? node.scrollHeight : scrollTop;
+  const state = { turns, markdown };
+  if (response) {
+    renderedResponses = state;
+    responseScrollTop = visible ? node.scrollTop : scrollTop;
+  } else {
+    renderedPrompts = state;
+    promptScrollTop = visible ? node.scrollTop : scrollTop;
+  }
 }
 
 function updateActiveTab() {
@@ -781,15 +910,29 @@ function updateActiveTab() {
     b.setAttribute("aria-selected", String(active));
   });
   el.tabEvents.style.display = activeTab === "events" ? "block" : "none";
-  el.tabResponse.style.display = activeTab === "response" ? "block" : "none";
+  const responseHidden = activeTab !== "response";
+  if (el.tabResponse.hidden !== responseHidden) {
+    if (responseHidden && renderedJobId) responseScrollTop = el.tabResponse.scrollTop;
+    el.tabResponse.hidden = responseHidden;
+    if (!responseHidden) el.tabResponse.scrollTop = responseScrollTop;
+  }
   const promptsHidden = activeTab !== "prompts";
   if (el.tabPrompts.hidden !== promptsHidden) {
-    if (promptsHidden) promptScrollTop = el.tabPrompts.scrollTop;
+    if (promptsHidden && renderedJobId) promptScrollTop = el.tabPrompts.scrollTop;
     el.tabPrompts.hidden = promptsHidden;
     if (!promptsHidden) el.tabPrompts.scrollTop = promptScrollTop;
   }
-  el.tabDiff.style.display = activeTab === "diff" ? "block" : "none";
-  el.btnRefreshDiff.style.display = activeTab === "diff" ? "inline-block" : "none";
+  const diffHidden = activeTab !== "diff";
+  if (el.tabDiff.hidden !== diffHidden) {
+    if (diffHidden && renderedJobId) {
+      diffScrollTop = el.diffContent.scrollTop;
+      diffScrollLeft = el.diffContent.scrollLeft;
+    }
+    el.tabDiff.hidden = diffHidden;
+    if (!diffHidden) el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
+  }
+  el.btnRefreshDiff.hidden = diffHidden;
+  el.detailMarkdown.hidden = responseHidden && promptsHidden;
 }
 
 function scheduleNextPoll(ms: number) {
@@ -825,6 +968,7 @@ function resetScopeView() {
   scopePending = true;
   selectedJobId = null;
   renderedJobId = null;
+  resetDetailContent();
   el.detailCard.style.display = "none";
   const notice = viewScope === "session" && !boundSessionId ? UNBOUND_JOBS_NOTICE : "";
   setButtonList(el.jobsList, notice ? `<div class="empty">${notice}</div>` : "", "data-job-id");
@@ -848,11 +992,6 @@ function resetSessionBinding(sessionId: string | null, jobId: string | null = nu
   activeTab = "events";
   updateActiveTab();
   el.tabEvents.replaceChildren();
-  el.tabResponse.replaceChildren();
-  el.tabPrompts.replaceChildren();
-  renderedPrompts = null;
-  promptScrollTop = 0;
-  el.diffContent.replaceChildren();
   setButtonList(el.diffFiles, "", "data-uri");
   el.whipNote.value = "";
   el.whipToast.textContent = "";
@@ -867,6 +1006,7 @@ function resetSessionBinding(sessionId: string | null, jobId: string | null = nu
   el.boardToast.textContent = "";
   setButtonList(el.boardPins, "", "data-pin-key");
   el.boardMessages.replaceChildren();
+  renderedBoardSignature = null;
   buttonMarkup.delete(el.boardMessages);
   renderSessionPicker();
   renderBoard(null);
@@ -875,9 +1015,10 @@ function resetSessionBinding(sessionId: string | null, jobId: string | null = nu
 function selectJob(jobId: string, jobSessionId?: string) {
   if (viewScope === "all" && jobSessionId && jobSessionId !== boundSessionId) {
     resetSessionBinding(jobSessionId, jobId, "all");
-  } else {
+  } else if (jobId !== selectedJobId) {
     selectedJobId = jobId;
     renderedJobId = null;
+    resetDetailContent();
     el.detailCard.style.display = "none";
   }
   if (initialized) void fetchSnapshot(false);
@@ -915,7 +1056,8 @@ async function fetchSnapshot(refreshGit = false) {
         ...scopeArgs(),
         ...(requestedJobId ? { job_id: requestedJobId } : {}),
         ...(refreshGit ? { refresh_git: true } : {}),
-        ...(activeTab === "prompts" ? { include_prompts: true } : {}),
+        ...(activeView === "jobs" && activeTab === "prompts" ? { include_prompts: true } : {}),
+        ...(activeView === "jobs" && activeTab === "response" ? { include_responses: true } : {}),
       },
     })) as SnapshotResult;
 
@@ -1183,6 +1325,40 @@ el.btnSaveSettings.addEventListener("click", async () => {
   }
 });
 
+for (const button of markdownButtons) {
+  button.addEventListener("click", async () => {
+    const markdown = button.dataset.markdown === "true";
+    if (markdownMutationInFlight !== null || markdown === confirmedMarkdown) return;
+
+    let error = "";
+    try {
+      markdownMutationInFlight = markdown;
+      showToast(el.markdownStatus, "");
+      refreshMarkdownDisplay();
+      const result = (await app.callServerTool({
+        name: "app_update_settings",
+        arguments: { scope: "session", render_markdown: markdown },
+      })) as SnapshotResult;
+      const settings = result.structuredContent?.settings;
+      if (result.isError || typeof settings?.renderMarkdown !== "boolean") {
+        error = result.content?.[0]?.text || "保存显示方式失败";
+      } else {
+        applyMarkdownSettings(settings);
+      }
+    } catch (reason) {
+      error = String(reason);
+    } finally {
+      markdownMutationInFlight = null;
+      try {
+        refreshMarkdownDisplay();
+      } catch (reason) {
+        error ||= String(reason);
+      }
+      if (error) showToast(el.markdownStatus, error, true);
+    }
+  });
+}
+
 el.btnRefresh.addEventListener("click", () => void fetchSnapshot(false));
 el.btnRefreshDiff.addEventListener("click", () => void fetchSnapshot(true));
 
@@ -1244,7 +1420,7 @@ document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     activeTab = (btn.dataset.tab as DetailTab) || "events";
     updateActiveTab();
-    if (activeTab === "prompts" && initialized && !pendingMutations) {
+    if ((activeTab === "prompts" || activeTab === "response") && initialized && !pendingMutations) {
       void fetchSnapshot(false);
     }
   });
@@ -1349,6 +1525,8 @@ app.ontoolresult = (result) => {
   }
   applyDragonSpeakSettings(sc.settings);
   syncDragonSpeakUi();
+  applyMarkdownSettings(sc.settings);
+  refreshMarkdownDisplay();
   // Fetch job and board details for the current view.
   if (initialized && (!pendingMutations || bindsSession)) void fetchSnapshot(false);
 };
@@ -1368,6 +1546,7 @@ async function init() {
   renderBoard(currentSnapshot);
   updateScopeUi();
   syncSettingsUi();
+  syncMarkdownUi();
   updateClearHistoryButton();
   initialized = true;
   await fetchSnapshot(false);

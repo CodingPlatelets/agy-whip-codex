@@ -83,7 +83,7 @@ jobs:
           OUT_DIR="$RUNNER_TEMP/release-assets"
           mkdir -p "$PKG_DIR/assets" "$OUT_DIR"
 
-          cp plugin.json mcp_config.json package.json package-lock.json LICENSE README.md "$PKG_DIR/"
+          cp plugin.json mcp_config.json package.json package-lock.json LICENSE THIRD_PARTY_NOTICES.md README.md "$PKG_DIR/"
           cp assets/logo.svg "$PKG_DIR/assets/"
           cp -r dist node_modules scripts skills src "$PKG_DIR/"
 

@@ -438,6 +438,24 @@
     }
     .toast.err { color: var(--err); }
 
+    #markdown-status {
+      position: fixed;
+      inset-inline: 16px;
+      bottom: 16px;
+      z-index: 1;
+      width: fit-content;
+      max-width: min(420px, calc(100% - 32px));
+      min-height: 0;
+      margin-inline: auto;
+      overflow-wrap: anywhere;
+    }
+    #markdown-status:not(:empty) {
+      padding: 8px 12px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      box-shadow: var(--shadow-card);
+    }
+
     .jobs-toolbar {
       display: flex;
       align-items: center;
@@ -573,7 +591,7 @@
       box-shadow: var(--shadow-pill);
     }
 
-    .log-box, .diff-box, .resp-box {
+    .log-box, .diff-box {
       background: var(--canvas);
       border-radius: var(--radius-md);
       padding: 12px 14px;
@@ -581,18 +599,40 @@
       font-size: 11.5px;
       max-height: 280px;
       overflow: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
       color: var(--ink-1);
     }
-    .resp-box {
-      font-family: var(--font);
-      font-size: 12.5px;
-      line-height: 1.65;
+    .log-box {
+      white-space: pre-wrap;
+      word-break: break-word;
     }
+    .diff-box { padding: 8px 0; tab-size: 4; white-space: normal; }
+    .diff-lines { width: max-content; min-width: 100%; }
+    .diff-line {
+      padding-inline: 14px;
+      min-height: 1.5em;
+      line-height: 1.5;
+      white-space: pre;
+    }
+    .diff-empty {
+      padding: 4px 14px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: var(--ink-3);
+    }
+    .diff-file, .diff-header { background: var(--surface-subtle); color: var(--ink-2); }
+    .diff-file { padding-block: 3px; color: var(--ink-1); font-weight: 600; }
+    .diff-line + .diff-file { margin-top: 8px; }
+    .diff-line.diff-meta + .diff-file:nth-child(2) { margin-top: 0; }
+    .diff-hunk { background: var(--accent-soft); color: var(--accent); }
+    .diff-add { background: var(--ok-soft); color: var(--ok); }
+    .diff-del { background: var(--err-soft); color: var(--err); }
+    .diff-meta { color: var(--ink-3); }
+    .diff-stat-add { color: var(--ok); font-weight: 600; }
+    .diff-stat-del { color: var(--err); font-weight: 600; }
 
     .prompt-list {
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: 12px;
       max-height: 280px;
       overflow: auto;
@@ -616,6 +656,74 @@
     }
     .prompt-header time { color: var(--ink-3); font-size: 11px; }
     .prompt-text { white-space: pre-wrap; word-break: break-word; }
+    #tab-response { font-size: 12.5px; line-height: 1.65; }
+    .response-error {
+      background: var(--err-soft);
+      color: var(--err);
+      border-radius: var(--radius-sm);
+      padding: 6px 8px;
+      margin-bottom: 8px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .markdown-control {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px 8px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .tabs-bar > .markdown-control, #btn-refresh-diff { margin-inline-start: auto; }
+    .markdown-seg { grid-template-columns: repeat(2, auto); gap: 2px; padding: 3px; }
+    .markdown-seg button { padding: 3px 8px; }
+
+    .md-body {
+      min-width: 0;
+      line-height: 1.55;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: normal;
+    }
+    .md-body > * + * { margin-block-start: 0.65em; }
+    .md-body :is(h1, h2, h3, h4, h5, h6) { line-height: 1.3; font-weight: 650; }
+    .md-body h1 { font-size: 1.4em; }
+    .md-body h2 { font-size: 1.25em; }
+    .md-body h3 { font-size: 1.12em; }
+    .md-body :is(h4, h5, h6) { font-size: 1em; }
+    .md-body :is(ol, ul) { padding-inline-start: 1.45em; }
+    .md-body li + li { margin-block-start: 0.2em; }
+    .md-body li:has(> input[type="checkbox"], > p > input[type="checkbox"]) { list-style: none; }
+    .md-body input[type="checkbox"] { margin-inline: -1.3em 0.35em; vertical-align: -0.1em; }
+    .md-body code {
+      padding: 0.1em 0.3em;
+      border-radius: 4px;
+      background: var(--surface-subtle);
+      font: 0.93em var(--mono);
+    }
+    .md-body pre {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      white-space: pre;
+      overflow-x: auto;
+      overflow-wrap: normal;
+    }
+    .md-body pre code { padding: 0; background: transparent; }
+    .md-body blockquote {
+      border-inline-start: 3px solid var(--accent);
+      padding-inline-start: 0.8em;
+      color: var(--ink-2);
+    }
+    .md-body hr { border: 0; border-top: 1px solid var(--surface-hover); }
+    .md-body a[href] { color: var(--accent); text-decoration: underline; }
+    .md-body .md-literal { white-space: pre-wrap; }
+    .md-table-wrap { max-width: 100%; overflow-x: auto; }
+    .md-body table { width: max-content; border-collapse: collapse; }
+    .md-body :is(th, td) { padding: 4px 8px; max-width: 28ch; border: 1px solid var(--surface-hover); }
+    .md-body th { background: var(--surface-subtle); }
 
     .event-line {
       padding: 4px 0;
@@ -632,19 +740,26 @@
       gap: 6px;
       margin-bottom: 10px;
     }
+    .file-list:empty { display: none; }
 
     .file-pill {
       font-family: var(--mono);
       font-size: 11px;
       padding: 4px 9px;
       border-radius: var(--radius-sm);
-      background: var(--accent-soft);
-      color: var(--accent);
+      background: var(--file-bg, var(--accent-soft));
+      color: var(--file-fg, var(--accent));
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
     .file-pill:hover:not(:disabled) {
-      background: var(--accent-hover);
-      color: var(--accent);
+      background: var(--file-bg, var(--accent-hover));
+      color: var(--file-fg, var(--accent));
+      box-shadow: inset 0 0 0 1px currentColor;
     }
+    .file-pill.file-added { --file-bg: var(--ok-soft); --file-fg: var(--ok); }
+    .file-pill.file-deleted { --file-bg: var(--err-soft); --file-fg: var(--err); }
+    .file-pill.file-renamed { --file-bg: var(--review-soft); --file-fg: var(--review); }
 
     .action-bar {
       display: flex;
@@ -665,6 +780,7 @@
     .view-switcher { grid-template-columns: 1fr 1fr; }
     .main-view, .board-stack, .board-list { display: flex; flex-direction: column; gap: 16px; }
     .board-list { gap: 8px; }
+    #board-bound .section-head { flex-wrap: wrap; }
     .board-list .empty { padding: 12px 0; color: var(--ink-3); }
     .board-entry {
       padding: 11px 13px;
@@ -680,7 +796,8 @@
     .board-entry-head time { margin-inline-start: auto; }
     .board-entry-head .soft { margin-inline-start: auto; }
     .board-entry-head, .board-text { overflow-wrap: anywhere; }
-    .board-text { white-space: pre-wrap; margin-top: 5px; }
+    .board-text { margin-top: 5px; }
+    .board-text:not(.md-body) { white-space: pre-wrap; }
     .board-meta { font-size: 11px; color: var(--ink-3); }
     .board-role, .board-type.contract { background: var(--accent-soft); color: var(--accent); }
     .board-type.question { background: var(--warn-soft); color: var(--warn); }
@@ -838,16 +955,22 @@
       <div class="tabs-bar">
         <div class="tabs" role="tablist">
           <button type="button" class="tab-btn active" data-tab="events" role="tab">实时事件</button>
-          <button type="button" class="tab-btn" data-tab="response" role="tab">Codex 回复</button>
+          <button type="button" class="tab-btn" id="btn-tab-response" data-tab="response" role="tab" aria-controls="tab-response">Codex 回复</button>
           <button type="button" class="tab-btn" data-tab="diff" role="tab">Git Diff</button>
           <button type="button" class="tab-btn" id="btn-tab-prompts" data-tab="prompts" role="tab" aria-controls="tab-prompts">派活指令</button>
         </div>
-        <button type="button" class="soft" id="btn-refresh-diff" style="display:none;">刷新当前工作区 Diff</button>
+        <button type="button" class="soft" id="btn-refresh-diff" hidden>刷新当前工作区 Diff</button>
+        <div class="markdown-control" id="detail-markdown" hidden>
+          <div class="seg markdown-seg" role="group" aria-label="文本显示方式">
+            <button type="button" data-markdown="false" aria-pressed="false">原文</button>
+            <button type="button" data-markdown="true" class="active" aria-pressed="true">MD</button>
+          </div>
+        </div>
       </div>
 
       <div id="tab-events" class="log-box"></div>
-      <div id="tab-response" class="resp-box" style="display:none;"></div>
-      <div id="tab-diff" style="display:none;">
+      <div id="tab-response" class="prompt-list" role="tabpanel" aria-labelledby="btn-tab-response" tabindex="0" hidden></div>
+      <div id="tab-diff" hidden>
         <div class="file-list" id="diff-files"></div>
         <div class="diff-box" id="diff-content"></div>
       </div>
@@ -877,7 +1000,15 @@
       <p class="surface empty" id="board-unbound">可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。</p>
       <div class="board-stack" id="board-bound" hidden>
         <section class="surface">
-          <h2 class="section-title" id="board-pins-heading" tabindex="-1">置顶契约</h2>
+          <div class="section-head">
+            <h2 class="section-title" id="board-pins-heading" tabindex="-1">置顶契约</h2>
+            <div class="markdown-control">
+              <div class="seg markdown-seg" role="group" aria-label="文本显示方式">
+                <button type="button" data-markdown="false" aria-pressed="false">原文</button>
+                <button type="button" data-markdown="true" class="active" aria-pressed="true">MD</button>
+              </div>
+            </div>
+          </div>
           <div class="board-list" id="board-pins"></div>
         </section>
         <section class="surface">
@@ -926,6 +1057,7 @@
         <button type="button" data-dragon-level="L3" aria-pressed="false" title="L3 重度递归龙语">L3</button>
       </div>
     </footer>
+    <div class="toast" id="markdown-status" role="status"></div>
   </div>
   <!--__APP_SCRIPT__-->
 </body>

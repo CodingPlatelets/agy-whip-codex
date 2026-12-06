@@ -48,8 +48,15 @@ const MAX_HISTORY_JOBS = 50;
 const MAX_EVENTS_PER_JOB = 200;
 const MAX_PROMPTS_PER_JOB = 20;
 const MAX_STORED_PROMPT_CHARS = 32_000;
+const MAX_RESPONSES_PER_JOB = 20;
+const MAX_STORED_TURN_RESPONSE_CHARS = 32_000;
+const MAX_LATEST_RESPONSE_CHARS = 60_000;
+const MAX_SNAPSHOT_RESPONSES_BYTES = 240_000;
 const MAX_STORED_RESPONSE_CHARS = 120_000;
 const MAX_MODEL_RESPONSE_CHARS = 16_000;
+const HISTORY_RESPONSE_TRUNCATION = "\n\n…（该轮历史回复已截断）";
+const LATEST_RESPONSE_TRUNCATION = "\n\n…（该轮回复已截断）";
+const SNAPSHOT_RESPONSE_TRUNCATION = "\n\n…（超出侧边栏快照体积上限，已截断）";
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
 
@@ -60,6 +67,7 @@ const DEFAULT_SETTINGS = {
   approvalPolicy: "never",
   maxWaitSeconds: 25,
   dragonSpeakLevel: DEFAULT_DRAGON_SPEAK_LEVEL,
+  renderMarkdown: true,
   revision: 0,
 };
 
@@ -123,8 +131,25 @@ function sanitizeSettings(raw) {
     approvalPolicy: "never", // Only non-interactive mode supported until approval UI exists
     maxWaitSeconds: maxWait,
     dragonSpeakLevel: normalizeDragonSpeakLevel(obj.dragonSpeakLevel),
+    renderMarkdown: typeof obj.renderMarkdown === "boolean" ? obj.renderMarkdown : DEFAULT_SETTINGS.renderMarkdown,
     revision: Number.isSafeInteger(obj.revision) && obj.revision >= 0 ? obj.revision : 0,
   };
+}
+
+function sliceResponseText(text, end) {
+  // Keep a UTF-16 surrogate pair together when cutting a reply.
+  const last = text.charCodeAt(end - 1);
+  const next = text.charCodeAt(end);
+  if (last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end -= 1;
+  return text.slice(0, end);
+}
+
+function truncateResponseText(text, limit, marker) {
+  return text.length > limit ? sliceResponseText(text, limit - marker.length) + marker : text;
+}
+
+function archiveResponseText(text) {
+  return truncateResponseText(text, MAX_STORED_TURN_RESPONSE_CHARS, HISTORY_RESPONSE_TRUNCATION);
 }
 
 function sanitizeJob(raw) {
@@ -148,6 +173,24 @@ function sanitizeJob(raw) {
         .slice(-MAX_PROMPTS_PER_JOB)
         .map(({ whipCount, text, ts }) => ({ whipCount, text: text.slice(0, MAX_STORED_PROMPT_CHARS), ts }))
     : [];
+  const responses = new Map();
+  if (Array.isArray(raw.responses)) {
+    for (const response of raw.responses) {
+      if (!response || !Number.isSafeInteger(response.whipCount) || response.whipCount < 0 ||
+          typeof response.text !== "string" || typeof response.ts !== "string" ||
+          response.ts.length > 32 || !Number.isFinite(Date.parse(response.ts))) continue;
+      const { whipCount, text, ts, status, error } = response;
+      responses.delete(whipCount);
+      responses.set(whipCount, {
+        whipCount,
+        text: archiveResponseText(text),
+        ts,
+        ...(VALID_STATUSES.has(status) && status !== "running" ? { status } : {}),
+        ...(typeof error === "string" && error ? { error: error.slice(0, 1200) } : {}),
+      });
+      if (responses.size > MAX_RESPONSES_PER_JOB) responses.delete(responses.keys().next().value);
+    }
+  }
   return {
     jobId: raw.jobId,
     sessionId: typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId : undefined,
@@ -174,6 +217,7 @@ function sanitizeJob(raw) {
     finishedAt: typeof raw.finishedAt === "string" ? raw.finishedAt : undefined,
     events,
     prompts,
+    responses: [...responses.values()],
     lastResponse: typeof raw.lastResponse === "string" ? raw.lastResponse.slice(0, MAX_STORED_RESPONSE_CHARS) : "",
     error: typeof raw.error === "string" ? raw.error : undefined,
     diffStat: typeof raw.diffStat === "string" ? raw.diffStat : "",
@@ -429,10 +473,25 @@ function addJobEvent(job, type, text) {
   job.updatedAt = now;
 }
 
-function finishJob(job, status, error, eventType, eventText) {
+function buildTurnResponse(job, text) {
+  return {
+    whipCount: job.whipCount,
+    text,
+    ts: job.status === "running" ? job.updatedAt : job.finishedAt || job.updatedAt,
+    status: job.status,
+    ...(job.status !== "running" && job.error ? { error: String(job.error).slice(0, 1200) } : {}),
+  };
+}
+
+function finishJob(job, status, error, eventType, eventText, recovered) {
   job.status = status;
   job.error = error;
   job.finishedAt = new Date().toISOString();
+  const response = buildTurnResponse(job, archiveResponseText(job.lastResponse || ""));
+  const index = job.responses.findIndex(({ whipCount }) => whipCount === job.whipCount);
+  if (index >= 0) job.responses[index] = response;
+  else job.responses.push(response);
+  job.responses = job.responses.slice(-MAX_RESPONSES_PER_JOB);
   job.activeTurnId = undefined;
   job.cancelRequested = false;
   delete job._turnStreamText;
@@ -440,18 +499,17 @@ function finishJob(job, status, error, eventType, eventText) {
   delete job._turnError;
   activeJobs.delete(job.jobId);
   addJobEvent(job, eventType, eventText);
-  persistJob(job, true);
+  // Crash recovery already holds the jobs lock and writes the finished batch.
+  if (recovered) recovered.push(job);
+  else persistJob(job, true);
 }
 
 updateJobs(() => {
   const recovered = [];
   for (const job of jobs) {
     if (job.status !== "running" || isLiveForeignJob(job)) continue;
-    job.status = "aborted";
-    job.finishedAt ||= new Date().toISOString();
-    job.error = "上次 Proxy 进程已退出，运行中的任务已标记为中断";
-    addJobEvent(job, "abort", job.error);
-    recovered.push(job);
+    const error = "上次 Proxy 进程已退出，运行中的任务已标记为中断";
+    finishJob(job, "aborted", error, "abort", error, recovered);
   }
   return recovered.length ? recovered : undefined;
 });
@@ -556,8 +614,8 @@ async function collectGitInfo(cwd, base) {
 
   const [statusOut, statOut, diffOut] = await Promise.all([
     runGit(repoRoot, ["status", "--porcelain=v1", "-z"]),
-    runGit(repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--stat", ...diffBase]),
-    runGit(repoRoot, ["diff", "--no-ext-diff", "--no-textconv", ...diffBase]),
+    runGit(repoRoot, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", ...diffBase]),
+    runGit(repoRoot, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", ...diffBase]),
   ]);
 
   if (statusOut === null && statOut === null && diffOut === null) return null;
@@ -1593,8 +1651,60 @@ function buildSessionDirectory(allJobs) {
   }));
 }
 
-// Full snapshot for app-only sidebar polling (on-demand git refresh & prompts loading)
-async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, includePrompts = false) {
+function fitLatestSnapshotResponse(response, remainingBytes) {
+  const marker = SNAPSHOT_RESPONSE_TRUNCATION;
+  const entry = { ...response, text: marker };
+  if (Buffer.byteLength(JSON.stringify(entry)) > remainingBytes) return;
+
+  let low = 0;
+  let high = Math.min(response.text.length, MAX_LATEST_RESPONSE_CHARS - marker.length);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    entry.text = sliceResponseText(response.text, mid) + marker;
+    if (Buffer.byteLength(JSON.stringify(entry)) <= remainingBytes) low = mid;
+    else high = mid - 1;
+  }
+  entry.text = sliceResponseText(response.text, low) + marker;
+  return entry;
+}
+
+function snapshotResponses(job) {
+  const responses = [...(job.responses || [])];
+  const lastResponse = job.lastResponse || "";
+  const currentIndex = responses.findIndex(({ whipCount }) => whipCount === job.whipCount);
+  let current = currentIndex >= 0 ? responses.splice(currentIndex, 1)[0] : undefined;
+  if (job.status === "running" || (!current && responses.length === 0 && (lastResponse || job.error))) {
+    current = buildTurnResponse(job, lastResponse);
+  } else if (current && lastResponse.length > current.text.length) {
+    current = { ...current, text: lastResponse };
+  }
+
+  responses.sort((a, b) => b.whipCount - a.whipCount);
+  if (current) responses.unshift(current);
+  const snapshot = [];
+  // Charge the serialized UTF-8 size, including JSON escapes, array brackets and commas.
+  let remainingBytes = MAX_SNAPSHOT_RESPONSES_BYTES - 2;
+  for (const response of responses) {
+    const latest = response === current;
+    const entry = latest
+      ? { ...response, text: truncateResponseText(response.text, MAX_LATEST_RESPONSE_CHARS, LATEST_RESPONSE_TRUNCATION) }
+      : response;
+    const bytes = Buffer.byteLength(JSON.stringify(entry)) + (snapshot.length ? 1 : 0);
+    if (bytes > remainingBytes) {
+      if (latest) {
+        const trimmed = fitLatestSnapshotResponse(response, remainingBytes);
+        if (trimmed) snapshot.push(trimmed);
+      }
+      break;
+    }
+    snapshot.push(entry);
+    remainingBytes -= bytes;
+  }
+  return snapshot.sort((a, b) => a.whipCount - b.whipCount);
+}
+
+// Full snapshot for app-only sidebar polling with on-demand git and turn details.
+async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, includePrompts = false, includeResponses = false) {
   refreshJobs();
   refreshSettings();
   const allJobs = jobs;
@@ -1619,7 +1729,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId, inc
       events: target.events.slice(-150),
       promptCount: target.prompts.length,
       ...(includePrompts ? { prompts: target.prompts } : {}),
-      lastResponse: (target.lastResponse || "").slice(0, 60_000),
+      ...(includeResponses ? { responses: snapshotResponses(target) } : {}),
       diffStat: liveWorktreeDiff ? liveWorktreeDiff.diffStat : target.diffStat,
       diffText: liveWorktreeDiff ? liveWorktreeDiff.diffText : target.diffText,
       changedFiles: liveWorktreeDiff ? liveWorktreeDiff.changedFiles : target.changedFiles || [],
@@ -1883,6 +1993,7 @@ server.registerTool(
       finishedAt: undefined,
       events: [],
       prompts: [{ whipCount: 0, text: args.prompt.slice(0, MAX_STORED_PROMPT_CHARS), ts: now }],
+      responses: [],
       lastResponse: "",
       error: undefined,
       diffStat: "",
@@ -1966,6 +2077,13 @@ server.registerTool(
       downgraded = policy.downgraded;
       if (args.model) job.model = args.model.trim();
       if (args.reasoning_effort) job.reasoningEffort = args.reasoning_effort;
+      // Archive the latest turn before clearing the per-turn fields.
+      const previous = job.responses.find(({ whipCount }) => whipCount === job.whipCount);
+      if (previous && job.lastResponse.length > previous.text.length) {
+        previous.text = archiveResponseText(job.lastResponse);
+      } else if (job.responses.length === 0 && (job.lastResponse || job.error)) {
+        job.responses.push(buildTurnResponse(job, archiveResponseText(job.lastResponse)));
+      }
       job.whipCount += 1;
       job.status = "running";
       job.ownerInstanceId = INSTANCE_ID;
@@ -2314,6 +2432,7 @@ server.registerTool(
       job_id: z.string().optional(),
       refresh_git: z.boolean().optional(),
       include_prompts: z.boolean().optional(),
+      include_responses: z.boolean().optional(),
       scope: SCOPE_ENUM.optional(),
       session_id: SESSION_ID_SCHEMA,
     },
@@ -2326,7 +2445,8 @@ server.registerTool(
       Boolean(args?.refresh_git),
       args.scope ?? "session",
       sid,
-      Boolean(args?.include_prompts)
+      Boolean(args?.include_prompts),
+      Boolean(args?.include_responses)
     );
     return { content: [{ type: "text", text: "ok" }], structuredContent: snap };
   }
@@ -2336,12 +2456,13 @@ server.registerTool(
   "app_update_settings",
   {
     title: "App Update Settings",
-    description: "Persist user-selected Codex defaults and Overseer Dragon-Speak level.",
+    description: "Persist user-selected Codex defaults, Dragon-Speak level, and Markdown display preference.",
     inputSchema: {
       model: z.string().min(1).optional(),
       reasoning_effort: EFFORT_SCHEMA.optional(),
       sandbox: SANDBOX_ENUM.optional(),
       dragon_speak_level: DRAGON_SPEAK_ENUM.optional(),
+      render_markdown: z.boolean().optional(),
       max_wait_seconds: z.number().min(5).max(50).optional(),
       selected_job_id: z.string().optional(),
       scope: SCOPE_ENUM.optional(),
@@ -2357,6 +2478,7 @@ server.registerTool(
         if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
         if (args.sandbox) next.sandbox = args.sandbox;
         if (args.dragon_speak_level !== undefined) next.dragonSpeakLevel = args.dragon_speak_level;
+        if (args.render_markdown !== undefined) next.renderMarkdown = args.render_markdown;
         if (args.max_wait_seconds !== undefined) next.maxWaitSeconds = args.max_wait_seconds;
       });
     } catch (error) {
