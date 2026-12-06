@@ -141,7 +141,7 @@ const BOARD_TYPES = new Set<BoardMessageType>(["note", "contract", "question", "
 const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。";
 const UNBOUND_BOARD_NOTICE = "可在上方下拉框选择会话，查看或留言到该会话的独立黑板。也可在对话中让代理派发任务或刷新监工来绑定。";
 
-const app = new App({ name: "codex-overseer-monitor", version: "1.5.2" }, {});
+const app = new App({ name: "codex-overseer-monitor", version: "1.5.3" }, {});
 
 let currentHostTheme: "light" | "dark" | null = null;
 const appliedHostStyleKeys = new Set<string>();

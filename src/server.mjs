@@ -958,7 +958,7 @@ class CodexAppServerClient {
         conn,
         "initialize",
         {
-          clientInfo: { name: "codex-overseer", version: "1.5.2" },
+          clientInfo: { name: "codex-overseer", version: "1.5.3" },
           capabilities: {},
         },
         15_000
@@ -1856,7 +1856,7 @@ function trackJob(job, run) {
 
 const server = new McpServer({
   name: "codex-overseer",
-  version: "1.5.2",
+  version: "1.5.3",
 });
 
 server.registerResource(
