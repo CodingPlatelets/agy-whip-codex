@@ -184,6 +184,7 @@ let renderedSessionOptions = "";
 let viewScope: "session" | "all" = "session";
 let selectedJobId: string | null = null;
 let renderedJobId: string | null = null;
+let renderedJobWhipCount: number | null = null;
 type DetailTab = "events" | "response" | "diff" | "prompts";
 let activeTab: DetailTab = "events";
 let renderedPrompts: RenderedTurns | null = null;
@@ -642,22 +643,15 @@ function renderSnapshot(snap: Snapshot) {
   if (snap.engine.runningJobs > 0) {
     el.engineDot.classList.add("busy");
     el.engineText.textContent = `施工中 · ${snap.engine.runningJobs}`;
-    el.btnEngine.textContent = "重启引擎";
-  } else if (snap.engine.state === "ready") {
-    el.engineDot.classList.add("ready");
-    el.engineText.textContent = "已就绪";
-    el.btnEngine.textContent = "停止引擎";
   } else if (snap.engine.state === "starting") {
     el.engineDot.classList.add("busy");
-    el.engineText.textContent = "启动中";
-    el.btnEngine.textContent = "停止引擎";
+    el.engineText.textContent = "刷新中";
   } else if (snap.engine.state === "error") {
     el.engineDot.classList.add("error");
     el.engineText.textContent = "异常";
-    el.btnEngine.textContent = "重启引擎";
   } else {
+    if (snap.engine.state === "ready") el.engineDot.classList.add("ready");
     el.engineText.textContent = "待命";
-    el.btnEngine.textContent = "预热引擎";
   }
 
   if (snap.engine.lastError) {
@@ -687,6 +681,7 @@ function renderSnapshot(snap: Snapshot) {
 
   if (snap.jobs.length === 0) {
     renderedJobId = null;
+    renderedJobWhipCount = null;
     const emptyMsg =
       viewScope === "session"
         ? boundSessionId
@@ -739,11 +734,13 @@ function renderSnapshot(snap: Snapshot) {
     el.detailCard.style.display = "none";
     if (renderedJobId) resetDetailContent();
     renderedJobId = null;
+    renderedJobWhipCount = null;
     return;
   }
 
   const switchedJob = renderedJobId !== detail.jobId;
   renderedJobId = detail.jobId;
+  renderedJobWhipCount = detail.whipCount ?? null;
   el.btnAbortJob.disabled = false;
   el.btnDeleteJob.disabled = false;
 
@@ -979,6 +976,7 @@ function resetScopeView() {
   pendingDetailRefresh = false;
   selectedJobId = null;
   renderedJobId = null;
+  renderedJobWhipCount = null;
   resetDetailContent();
   el.detailCard.style.display = "none";
   const notice = viewScope === "session" && !boundSessionId ? UNBOUND_JOBS_NOTICE : "";
@@ -1029,6 +1027,7 @@ function selectJob(jobId: string, jobSessionId?: string) {
   } else if (jobId !== selectedJobId) {
     selectedJobId = jobId;
     renderedJobId = null;
+    renderedJobWhipCount = null;
     resetDetailContent();
     el.detailCard.style.display = "none";
   }
@@ -1037,7 +1036,7 @@ function selectJob(jobId: string, jobSessionId?: string) {
 
 async function mutateSnapshot(
   name: string,
-  args: Record<string, string>,
+  args: Record<string, unknown>,
   onResult?: (res: SnapshotResult, current: boolean) => void
 ) {
   const seq = beginViewRequest();
@@ -1379,24 +1378,28 @@ el.btnRefresh.addEventListener("click", () => void fetchSnapshot(false));
 el.btnRefreshDiff.addEventListener("click", () => void fetchSnapshot(true));
 
 el.btnEngine.addEventListener("click", async () => {
+  const showModelToast = (message: string, isError = false) => {
+    const saveToastVisible = activeView === "jobs" && !settingsCollapsed;
+    showToast(saveToastVisible ? el.saveToast : el.markdownStatus, message, isError);
+  };
   el.btnEngine.disabled = true;
+  el.btnEngine.textContent = "刷新中...";
   try {
-    const state = currentSnapshot?.engine.state;
-    const action =
-      state === "idle"
-        ? "start"
-        : state === "ready" && (currentSnapshot?.engine.runningJobs ?? 0) === 0
-          ? "stop"
-          : "restart";
     const res = await mutateSnapshot("app_control_engine", {
       ...scopeArgs(),
-      action,
+      action: "refresh_models",
       ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
     });
-    if (res?.isError) showToast(el.saveToast, res.content?.[0]?.text || "引擎操作失败", true);
+    if (!res) return;
+    if (res.isError) {
+      showModelToast(res.content?.[0]?.text || "刷新模型失败", true);
+    } else {
+      showModelToast("模型目录已更新");
+    }
   } catch (error) {
-    showToast(el.saveToast, String(error), true);
+    showModelToast(String(error), true);
   } finally {
+    el.btnEngine.textContent = "刷新模型";
     el.btnEngine.disabled = false;
   }
 });
@@ -1421,6 +1424,7 @@ el.btnClearHistory.addEventListener("click", async () => {
       if (current && !result.isError) {
         selectedJobId = null;
         renderedJobId = null;
+        renderedJobWhipCount = null;
       }
     });
     if (res?.isError) showToast(el.saveToast, res.content?.[0]?.text || "清除历史失败", true);
@@ -1445,14 +1449,22 @@ document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
 el.btnAbortJob.addEventListener("click", async () => {
   const targetId = renderedJobId;
   if (!targetId) return;
+  const showAbortToast = (message: string, isError: boolean) => {
+    const whipToastVisible = renderedJobId === targetId && !el.jobsView.hidden &&
+      el.detailCard.style.display !== "none" && el.whipBox.style.display !== "none";
+    showToast(whipToastVisible ? el.whipToast : el.markdownStatus, message, isError);
+  };
   el.btnAbortJob.disabled = true;
   try {
-    const res = await mutateSnapshot("app_abort_job", jobActionArgs(targetId));
-    if (res?.isError) {
-      showToast(el.whipToast, res.content?.[0]?.text || "急停失败", true);
-    }
+    const res = await mutateSnapshot("app_abort_job", {
+      ...jobActionArgs(targetId),
+      ...(renderedJobWhipCount !== null ? { whip_count: renderedJobWhipCount } : {}),
+    });
+    if (!res) return;
+    const isError = Boolean(res.isError);
+    showAbortToast(res.content?.[0]?.text || (isError ? "急停失败" : "已发送急停请求"), isError);
   } catch (error) {
-    showToast(el.whipToast, String(error), true);
+    showAbortToast(String(error), true);
   } finally {
     if (renderedJobId === targetId) el.btnAbortJob.disabled = false;
   }

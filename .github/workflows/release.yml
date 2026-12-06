@@ -55,8 +55,11 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           node --check src/server.mjs
+          node --check src/job-store.mjs
+          node --check src/codex-runtime.mjs
           node --check src/board-store.mjs
           node --check src/dragon-speak.mjs
+          node --check scripts/job-runner.mjs
           node --check scripts/board-mcp.mjs
           node --check scripts/wait-job.mjs
           npm run build:ui
