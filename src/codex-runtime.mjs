@@ -7,7 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   DEFAULT_MODEL_PRESETS, EFFORT_SCHEMA, MAX_EVENTS_PER_JOB, MAX_LINE_BYTES, MAX_STORED_RESPONSE_CHARS,
-  addJobEvent, createJobStore, finishJobRecord, sliceTailSurrogateSafe, truncateDiffText,
+  addJobEvent, createJobStore, finishJobRecord, formatServiceTierLabel, normalizeServiceTier,
+  sliceTailSurrogateSafe, truncateDiffText,
 } from "./job-store.mjs";
 
 const DEFAULT_PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -516,8 +517,56 @@ function buildSandboxPolicy(job) {
 
 const TURN_EVENT_METHODS = new Set([
   "item/started", "item/completed", "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
-  "turn/diff/updated", "turn/completed", "error",
+  "turn/diff/updated", "turn/completed", "thread/settings/updated", "error",
 ]);
+
+function wireServiceTier(serviceTier, conn) {
+  const normalized = normalizeServiceTier(serviceTier) || "default";
+  if (normalized === "default") return null;
+  if (normalized === "priority" && conn?.legacySpeedTiers) return "fast";
+  return normalized;
+}
+
+function extractModelServiceTiers(model) {
+  const rawTiers = model?.serviceTiers ?? model?.service_tiers;
+  if (Array.isArray(rawTiers)) {
+    const seen = new Set();
+    const out = [];
+    for (const item of rawTiers) {
+      const rawId = typeof item === "string" ? item : item?.id ?? item?.name;
+      const id = normalizeServiceTier(rawId);
+      if (!id || id === "default" || seen.has(id)) continue;
+      seen.add(id);
+      const name = typeof item?.name === "string" && item.name.trim()
+        ? item.name.trim()
+        : formatServiceTierLabel(id);
+      const description = typeof item?.description === "string" ? item.description.trim() : "";
+      out.push({ id, name, description });
+    }
+    return out;
+  }
+  const legacyTiers = model?.additionalSpeedTiers ?? model?.additional_speed_tiers;
+  if (Array.isArray(legacyTiers)) {
+    const seen = new Set();
+    const out = [];
+    for (const rawId of legacyTiers) {
+      const id = normalizeServiceTier(rawId);
+      if (!id || id === "default" || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, name: formatServiceTierLabel(id), description: "" });
+    }
+    return out;
+  }
+  return [];
+}
+
+function detectLegacySpeedTiers(result) {
+  const list = result?.data || result?.models || (Array.isArray(result) ? result : []);
+  if (!Array.isArray(list)) return false;
+  const hasCatalogServiceTiers = list.some((m) => Array.isArray(m?.serviceTiers ?? m?.service_tiers));
+  const hasLegacySpeedTiers = list.some((m) => Array.isArray(m?.additionalSpeedTiers ?? m?.additional_speed_tiers));
+  return !hasCatalogServiceTiers && hasLegacySpeedTiers;
+}
 
 function parseListedModels(result) {
   const list = result?.data || result?.models || (Array.isArray(result) ? result : []);
@@ -534,6 +583,8 @@ function parseListedModels(result) {
         const parsed = EFFORT_SCHEMA.safeParse(effort?.reasoningEffort ?? effort?.effort ?? effort);
         return parsed.success ? [parsed.data] : [];
       }) : [],
+      serviceTiers: extractModelServiceTiers(model),
+      defaultServiceTier: normalizeServiceTier(model.defaultServiceTier ?? model.default_service_tier) ?? null,
     }];
   });
 }
@@ -554,13 +605,14 @@ function rateLimitsUnsupported(error) {
 
 class CodexAppServerClient {
   constructor({
-    version = "0.0.0", pluginRoot = DEFAULT_PLUGIN_ROOT, dataDir,
+    version = "0.0.0", pluginRoot = DEFAULT_PLUGIN_ROOT, dataDir, legacySpeedTiers = false,
     onEvent, onProgress, onModelsDiscovered, onRateLimits = null, onFinalize,
   } = {}) {
     this.version = version;
     this.pluginRoot = pluginRoot;
     this.dataDir = path.resolve(dataDir || process.env.PLUGIN_DATA ||
       path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", path.basename(path.resolve(pluginRoot))));
+    this.legacySpeedTiers = Boolean(legacySpeedTiers);
     this.onEvent = onEvent;
     this.onProgress = onProgress;
     this.onModelsDiscovered = onModelsDiscovered;
@@ -624,6 +676,7 @@ class CodexAppServerClient {
       turnWaiters: new Map(),
       startingTurns: new Map(),
       resumedThreads: new Set(),
+      legacySpeedTiers: this.legacySpeedTiers,
       stdoutBuf: "",
       stderrTail: [],
     };
@@ -696,9 +749,12 @@ class CodexAppServerClient {
     const result = await this.sendRequestOn(conn, "model/list", {}, timeoutMs);
     const models = parseListedModels(result);
     if (!models.length) return this.models;
+    const legacySpeedTiers = detectLegacySpeedTiers(result);
     if (this.conn === conn && !conn.closed) {
+      conn.legacySpeedTiers = legacySpeedTiers;
+      this.legacySpeedTiers = legacySpeedTiers;
       this.models = models;
-      await this.onModelsDiscovered?.(models, conn.sourceKey, conn.userAgent);
+      await this.onModelsDiscovered?.(models, conn.sourceKey, conn.userAgent, { legacySpeedTiers });
     }
     return models;
   }
@@ -816,6 +872,7 @@ class CodexAppServerClient {
         rateLimitsUnsupported: rateLimits.status === "rejected" && rateLimitsUnsupported(rateLimits.reason),
         userAgent: conn.userAgent,
         sourceKey: conn.sourceKey,
+        legacySpeedTiers: conn.legacySpeedTiers,
       };
     } finally {
       await this.dispose();
@@ -975,6 +1032,12 @@ class CodexAppServerClient {
       }
       return;
     }
+    if (method === "thread/settings/updated") {
+      if (params.threadSettings && Object.hasOwn(params.threadSettings, "serviceTier")) {
+        void this.reconcileServiceTier(conn, job, params.threadSettings, { immediate: false });
+      }
+      return;
+    }
     if (method === "error") {
       const message = params.error?.message || JSON.stringify(params.error || params);
       if (params.willRetry) {
@@ -1045,6 +1108,22 @@ class CodexAppServerClient {
     await this.onProgress?.(job, { immediate: true });
   }
 
+  async reconcileServiceTier(conn, job, res, { immediate = true } = {}) {
+    if (!res || !Object.hasOwn(res, "serviceTier")) return;
+    const requested = normalizeServiceTier(job.serviceTier) || "default";
+    const actual = normalizeServiceTier(res.serviceTier) || "default";
+    if (requested === actual) return;
+    job.serviceTier = actual;
+    const text = `加速档位 ${formatServiceTierLabel(requested)} 当前模型或账号不可用，已回退为 ${formatServiceTierLabel(actual)}`;
+    if (immediate) {
+      addJobEvent(job, "tier", text);
+      await this.onEvent?.(job, "tier", text);
+      await this.onProgress?.(job, { immediate: true });
+    } else {
+      this.emitEvent(conn, job, "tier", text, true);
+    }
+  }
+
   async executeTurn(job, prompt) {
     if (job.cancelRequested) return;
     const conn = await this.ensureConnected();
@@ -1057,6 +1136,7 @@ class CodexAppServerClient {
       const params = {
         cwd: job.cwd,
         model: job.model,
+        serviceTier: wireServiceTier(job.serviceTier, conn),
         sandbox: job.sandbox,
         approvalPolicy: "never",
         config: threadConfig(job, this),
@@ -1069,6 +1149,7 @@ class CodexAppServerClient {
         job.threadId = result.thread.id;
       }
       conn.resumedThreads.add(job.threadId);
+      await this.reconcileServiceTier(conn, job, result, { immediate: true });
       if (!threadId) await this.onProgress?.(job, { immediate: true });
     }
 
@@ -1086,6 +1167,7 @@ class CodexAppServerClient {
         threadId: job.threadId,
         input: [{ type: "text", text: prompt, text_elements: [] }],
         model: job.model,
+        serviceTier: wireServiceTier(job.serviceTier, conn),
         effort: job.reasoningEffort,
         cwd: job.cwd,
         approvalPolicy: "never",

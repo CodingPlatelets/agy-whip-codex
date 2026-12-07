@@ -11,6 +11,7 @@ type DragonSpeakLevel = "L0" | "L1" | "L2" | "L3";
 interface Settings {
   model: string;
   reasoningEffort: string;
+  serviceTier: string;
   sandbox: string;
   approvalPolicy: string;
   maxWaitSeconds: number;
@@ -28,10 +29,18 @@ interface DragonContextAck {
   contextText?: string;
 }
 
+interface ModelServiceTier {
+  id: string;
+  name: string;
+  description?: string;
+}
+
 interface ModelPreset {
   id: string;
   displayName: string;
   efforts: string[];
+  serviceTiers?: ModelServiceTier[];
+  defaultServiceTier?: string | null;
 }
 
 interface JobEvent {
@@ -85,6 +94,7 @@ interface JobSummary {
   whipCount: number;
   model: string;
   reasoningEffort: string;
+  serviceTier: string;
   sandbox: string;
   startedAt: string;
   updatedAt: string;
@@ -168,6 +178,10 @@ interface Snapshot {
 
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const ALL_EFFORTS = ["none", "persistent", "minimal", ...DEFAULT_EFFORTS];
+const DEFAULT_SERVICE_TIERS: ModelServiceTier[] = [
+  { id: "priority", name: "Fast", description: "2x speed, increased usage" },
+  { id: "ultrafast", name: "Ultra Fast", description: "The fastest available responses for latency-sensitive work." },
+];
 const ALLOWED_STATUS_CLASS = new Set<JobStatus>(["running", "completed", "failed", "aborted"]);
 const BOARD_TYPES = new Set<BoardMessageType>(["note", "contract", "question", "blocker", "handoff", "review"]);
 const UNBOUND_JOBS_NOTICE = "当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。";
@@ -254,10 +268,34 @@ const whipDraftByJob = new Map<string, string>();
 const buttonMarkup = new WeakMap<HTMLElement, string>();
 
 let modelPresets: ModelPreset[] = [
-  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: DEFAULT_EFFORTS },
-  { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: DEFAULT_EFFORTS },
-  { id: "gpt-6.1-sol", displayName: "GPT-6.1-Sol", efforts: DEFAULT_EFFORTS },
-  { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: DEFAULT_EFFORTS },
+  {
+    id: "gpt-6.2-sol",
+    displayName: "GPT-6.2-Sol",
+    efforts: DEFAULT_EFFORTS,
+    serviceTiers: DEFAULT_SERVICE_TIERS,
+    defaultServiceTier: null,
+  },
+  {
+    id: "gpt-6.2-astra",
+    displayName: "GPT-6.2-Astra",
+    efforts: DEFAULT_EFFORTS,
+    serviceTiers: [DEFAULT_SERVICE_TIERS[0]],
+    defaultServiceTier: null,
+  },
+  {
+    id: "gpt-6.1-sol",
+    displayName: "GPT-6.1-Sol",
+    efforts: DEFAULT_EFFORTS,
+    serviceTiers: [DEFAULT_SERVICE_TIERS[0]],
+    defaultServiceTier: null,
+  },
+  {
+    id: "gpt-5.6-sol",
+    displayName: "GPT-5.6-Sol",
+    efforts: DEFAULT_EFFORTS,
+    serviceTiers: [{ id: "priority", name: "Fast", description: "1.5x speed, increased usage" }],
+    defaultServiceTier: null,
+  },
 ];
 
 const el = {
@@ -297,6 +335,7 @@ const el = {
   inputModel: document.getElementById("input-model") as HTMLInputElement,
   modelChips: document.getElementById("model-chips")!,
   effortSeg: document.getElementById("effort-seg")!,
+  serviceTierSeg: document.getElementById("service-tier-seg")!,
   sandboxSeg: document.getElementById("sandbox-seg")!,
   btnSaveSettings: document.getElementById("btn-save-settings") as HTMLButtonElement,
   saveToast: document.getElementById("save-toast")!,
@@ -332,6 +371,7 @@ const el = {
 let draftSettings: Settings = {
   model: "gpt-6.2-sol",
   reasoningEffort: "high",
+  serviceTier: "default",
   sandbox: "workspace-write",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
@@ -388,10 +428,30 @@ function showToast(node: HTMLElement, msg: string, isErr = false) {
 
 function setDraftModel(model: string) {
   draftSettings.model = model;
-  const supported = modelPresets.find((m) => m.id === model)?.efforts;
+  const preset = modelPresets.find((m) => m.id === model);
+  const supported = preset?.efforts;
   if (supported?.length && !supported.includes(draftSettings.reasoningEffort)) {
     draftSettings.reasoningEffort = supported.includes("high") ? "high" : supported[0];
   }
+  if (preset && Array.isArray(preset.serviceTiers) && draftSettings.serviceTier !== "default") {
+    const supportedTiers = preset.serviceTiers.map((t) => t.id);
+    if (!supportedTiers.includes(draftSettings.serviceTier)) {
+      draftSettings.serviceTier = "default";
+    }
+  }
+}
+
+function formatServiceTierLabel(tier: string, catalogName?: string): string {
+  if (!tier || tier === "default") return "标准";
+  if (tier === "priority") return catalogName || "Fast";
+  if (tier === "ultrafast") return "Ultra Fast";
+  return catalogName || tier;
+}
+
+function serviceTierBadgeClass(tier: string): string {
+  if (tier === "ultrafast") return "tier-ultrafast";
+  if (tier === "priority") return "tier-fast";
+  return "meta";
 }
 
 function setButtonList(node: HTMLElement, html: string, key: string): boolean {
@@ -426,6 +486,42 @@ function renderEffortButtons() {
   });
 }
 
+function renderServiceTierButtons() {
+  const preset = modelPresets.find((m) => m.id === draftSettings.model);
+  const catalogTiers = preset && Array.isArray(preset.serviceTiers) ? preset.serviceTiers : DEFAULT_SERVICE_TIERS;
+  const options: ModelServiceTier[] = [
+    { id: "default", name: "标准", description: "标准速度 (default)" },
+    ...catalogTiers,
+  ];
+  if (
+    draftSettings.serviceTier &&
+    draftSettings.serviceTier !== "default" &&
+    !options.some((t) => t.id === draftSettings.serviceTier)
+  ) {
+    options.push({
+      id: draftSettings.serviceTier,
+      name: formatServiceTierLabel(draftSettings.serviceTier),
+      description: "当前模型目录未声明此档位",
+    });
+  }
+  const html = options
+    .map((tier) => {
+      const label = tier.id === "default" ? "标准" : formatServiceTierLabel(tier.id, tier.name);
+      const active = tier.id === draftSettings.serviceTier;
+      const title = tier.description || label;
+      return `<button type="button" data-service-tier="${escapeHtml(tier.id)}" class="${active ? "active" : ""}" aria-pressed="${active}" title="${escapeHtml(title)}">${escapeHtml(label)}</button>`;
+    })
+    .join("");
+  if (!setButtonList(el.serviceTierSeg, html, "data-service-tier")) return;
+  el.serviceTierSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      draftSettings.serviceTier = btn.dataset.serviceTier || "default";
+      settingsRevision += 1;
+      syncSettingsUi();
+    });
+  });
+}
+
 function renderModelChips() {
   const html = modelPresets
     .map(
@@ -447,9 +543,14 @@ function syncSettingsUi() {
   if (document.activeElement !== el.inputModel) {
     el.inputModel.value = draftSettings.model;
   }
-  el.settingsSummary.textContent = `${draftSettings.model} · ${draftSettings.reasoningEffort}`;
+  const tierSummary =
+    draftSettings.serviceTier && draftSettings.serviceTier !== "default"
+      ? ` · ${formatServiceTierLabel(draftSettings.serviceTier)}`
+      : "";
+  el.settingsSummary.textContent = `${draftSettings.model} · ${draftSettings.reasoningEffort}${tierSummary}`;
   renderModelChips();
   renderEffortButtons();
+  renderServiceTierButtons();
   el.sandboxSeg.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
     const active = b.dataset.sandbox === draftSettings.sandbox;
     b.classList.toggle("active", active);
@@ -807,11 +908,16 @@ function renderSnapshot(snap: Snapshot) {
 
   applyDragonSpeakSettings(snap.settings);
   if (!isSettingsDirty()) {
-    draftSettings = { ...snap.settings, dragonSpeakLevel: draftSettings.dragonSpeakLevel };
+    draftSettings = {
+      ...snap.settings,
+      serviceTier: snap.settings.serviceTier || "default",
+      dragonSpeakLevel: draftSettings.dragonSpeakLevel,
+    };
     syncSettingsUi();
   } else {
     renderModelChips();
     renderEffortButtons();
+    renderServiceTierButtons();
   }
   syncDragonSpeakUi();
 
@@ -852,6 +958,7 @@ function renderSnapshot(snap: Snapshot) {
           <div class="badges">
             <span class="badge board-role">${escapeHtml(j.agentName)}</span>
             <span class="badge meta">${escapeHtml(j.model)} · ${escapeHtml(j.reasoningEffort)}</span>
+            ${j.serviceTier && j.serviceTier !== "default" ? `<span class="badge ${serviceTierBadgeClass(j.serviceTier)}">${escapeHtml(formatServiceTierLabel(j.serviceTier))}</span>` : ""}
             <span class="badge meta">${escapeHtml(j.sandbox)}</span>
             ${workspaceBadge(j.workspace)}
             ${whipBadge}
@@ -890,7 +997,10 @@ function renderSnapshot(snap: Snapshot) {
   const detailStatus = safeStatus(detail.status);
   el.detailCard.style.display = "flex";
   el.detailTitle.textContent = detail.title;
-  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
+  const detailTier = detail.serviceTier && detail.serviceTier !== "default"
+    ? ` · ${formatServiceTierLabel(detail.serviceTier)}`
+    : "";
+  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)}${detailTier} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
   el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
   renderDetailWorkspace(detail.workspace, switchedJob);
 
@@ -1465,6 +1575,7 @@ el.btnSaveSettings.addEventListener("click", async () => {
       ...scopeArgs(),
       model,
       reasoning_effort: draftSettings.reasoningEffort,
+      service_tier: draftSettings.serviceTier || "default",
       sandbox: draftSettings.sandbox,
       ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
     }, (result) => {

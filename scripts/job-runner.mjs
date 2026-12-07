@@ -13,7 +13,7 @@ const RUNNER_INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(3).toString
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROGRESS_FIELDS = [
   "events", "lastResponse", "diffStat", "diffText", "changedFiles", "threadId", "cwd",
-  "worktreePath", "worktreeBase", "worktreePreparing", "originRepoRoot", "sandbox",
+  "worktreePath", "worktreeBase", "worktreePreparing", "originRepoRoot", "sandbox", "serviceTier",
 ];
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES", "EINTR", "EAGAIN"]);
 const DEFAULT_ABORT_REASON = "任务已被中止";
@@ -283,16 +283,18 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
     }
 
     const { version } = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
+    const cachedModels = store.loadCachedModels({ withMetadata: true });
     client = new CodexAppServerClient({
       version,
       pluginRoot: PLUGIN_ROOT,
       dataDir: store.DATA_DIR,
+      legacySpeedTiers: cachedModels.legacySpeedTiers,
       onEvent,
       onProgress,
       onRateLimits,
-      onModelsDiscovered(models, sourceKey) {
+      onModelsDiscovered(models, sourceKey, _userAgent, meta) {
         try {
-          store.saveCachedModels(models, sourceKey);
+          store.saveCachedModels(models, sourceKey, meta);
         } catch (error) {
           warn("model cache write", error);
         }

@@ -16,9 +16,10 @@ import {
 } from "./dragon-speak.mjs";
 import {
   AGENT_NAME, DEFAULT_SETTINGS, EFFORT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS, MAX_MODEL_RESPONSE_CHARS,
-  MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, REQUIRED_SESSION_ID, SANDBOX_ENUM, SESSION_ID_SCHEMA,
-  addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName, finishJobRecord,
-  isPidAlive, ownerPid, sliceResponseText, snapshotResponses, summarizeJob,
+  MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, REQUIRED_SESSION_ID, SANDBOX_ENUM, SERVICE_TIER_SCHEMA,
+  SESSION_ID_SCHEMA, addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName,
+  finishJobRecord, formatServiceTierLabel, formatServiceTierText, isPidAlive, normalizeServiceTier, ownerPid,
+  sliceResponseText, snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, worktreeGit } from "./codex-runtime.mjs";
 import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
@@ -252,7 +253,7 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true } = {}) 
       if (flight.updateModels) {
         try {
           if (!res.models?.length) throw res.modelsError || new Error("Codex 未返回可用模型");
-          store.saveCachedModels(res.models, res.sourceKey);
+          store.saveCachedModels(res.models, res.sourceKey, { legacySpeedTiers: res.legacySpeedTiers });
           lastEngineError = undefined;
         } catch (error) {
           lastEngineError = error?.message || String(error);
@@ -459,7 +460,7 @@ function formatJobReplyForModel(job, extraNote = "") {
     `job_id: ${job.jobId}`,
     `agent_name: ${job.agentName}`,
     `status: ${job.status}`,
-    `model: ${job.model} (reasoning_effort=${job.reasoningEffort})`,
+    `model: ${job.model} (reasoning_effort=${job.reasoningEffort}, service_tier=${formatServiceTierText(job.serviceTier)})`,
     `sandbox: ${job.sandbox}`,
     `whip_count: ${job.whipCount}`,
   ];
@@ -552,7 +553,7 @@ server.registerTool(
     }
     const snap = buildCompactSnapshot(args.job_id, sid);
     const dragonSummary = args.dragon_speak_level !== undefined ? ` | 龙语: ${snap.settings.dragonSpeakLevel}` : "";
-    const summary = `Codex 监工面板已刷新 | 默认配置: ${snap.settings.model} (${snap.settings.reasoningEffort}, ${snap.settings.sandbox}) | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})${dragonSummary}`;
+    const summary = `Codex 监工面板已刷新 | 默认配置: ${snap.settings.model} (${snap.settings.reasoningEffort}, ${formatServiceTierLabel(snap.settings.serviceTier)}, ${snap.settings.sandbox}) | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})${dragonSummary}`;
     return {
       content: [{ type: "text", text: appendDragonSpeakNote(summary, sid) }],
       structuredContent: snap,
@@ -585,6 +586,9 @@ server.registerTool(
       reasoning_effort: EFFORT_SCHEMA.optional().describe(
         "Optional one-off reasoning effort override; omit to use the user's saved default."
       ),
+      service_tier: SERVICE_TIER_SCHEMA.optional().describe(
+        "Optional one-off speed / service tier override: 'default' (standard), 'fast' (or 'priority'), 'ultrafast' (or 'ultra_fast' / 'ultra-fast'), or 'flex'; omit to use the user's saved default."
+      ),
       developer_instructions: z
         .string()
         .optional()
@@ -608,6 +612,8 @@ server.registerTool(
     const effectiveModel = (args.model || settings.model || DEFAULT_SETTINGS.model).trim();
     const effectiveEffort =
       args.reasoning_effort || settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort;
+    const effectiveServiceTier =
+      normalizeServiceTier(args.service_tier) || settings.serviceTier || DEFAULT_SETTINGS.serviceTier;
     const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
 
     const jobId = `cx_${crypto.randomBytes(12).toString("hex")}`;
@@ -627,6 +633,7 @@ server.registerTool(
       whipCount: 0,
       model: effectiveModel,
       reasoningEffort: effectiveEffort,
+      serviceTier: effectiveServiceTier,
       sandbox: effectiveSandbox,
       startedAt: now,
       updatedAt: now,
@@ -643,7 +650,7 @@ server.registerTool(
     addJobEvent(
       job,
       "dispatch",
-      `agent=${job.agentName} · model=${effectiveModel} · effort=${effectiveEffort} · sandbox=${effectiveSandbox}${
+      `agent=${job.agentName} · model=${effectiveModel} · effort=${effectiveEffort} · speed=${formatServiceTierLabel(effectiveServiceTier)} · sandbox=${effectiveSandbox}${
         downgraded ? " (已按安全锁降级)" : ""
       }`
     );
@@ -665,11 +672,18 @@ server.registerTool(
     const launchFailed = launchRunner(job);
     if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(jobId, 0, waitSec);
 
-    const extraNote = downgraded
-      ? `注意：请求的 sandbox=${args.sandbox} 超出侧边栏安全锁上限，已强制降级为 ${effectiveSandbox}`
-      : "";
     const latest = findJob(jobId, sid);
-    return textResult(appendDragonSpeakNote(formatJobReplyForModel(latest || job, extraNote), sid), launchFailed);
+    const resolved = latest || job;
+    const extraNotes = [];
+    if (downgraded) {
+      extraNotes.push(`注意：请求的 sandbox=${args.sandbox} 超出侧边栏安全锁上限，已强制降级为 ${effectiveSandbox}`);
+    }
+    if (resolved.serviceTier !== effectiveServiceTier) {
+      extraNotes.push(
+        `注意：请求的加速档位 ${formatServiceTierLabel(effectiveServiceTier)} 当前模型或账号不可用，已回退为 ${formatServiceTierLabel(resolved.serviceTier)}`
+      );
+    }
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(resolved, extraNotes.join("；")), sid), launchFailed);
   }
 );
 
@@ -685,6 +699,9 @@ server.registerTool(
       prompt: z.string().min(1).describe("Specific bugs, failing tests, diff issues, and required fixes."),
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
+      service_tier: SERVICE_TIER_SCHEMA.optional().describe(
+        "Optional speed / service tier override for this rework turn ('default', 'fast'/'priority', 'ultrafast', or 'flex')."
+      ),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
     },
   },
@@ -723,6 +740,7 @@ server.registerTool(
         downgraded = policy.downgraded;
         if (args.model) target.model = args.model.trim();
         if (args.reasoning_effort) target.reasoningEffort = args.reasoning_effort;
+        if (args.service_tier) target.serviceTier = normalizeServiceTier(args.service_tier);
         // Archive the latest turn before clearing the per-turn fields.
         const previous = target.responses.find(({ whipCount }) => whipCount === target.whipCount);
         if (previous && target.lastResponse.length > previous.text.length) {
@@ -770,13 +788,21 @@ server.registerTool(
       return rejection;
     }
 
+    const requestedServiceTier = job.serviceTier;
     const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
     const launchFailed = launchRunner(job);
     if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(job.jobId, nextWhip, waitSec);
 
-    const extraNote = downgraded ? `注意：该任务的沙箱上限已按侧边栏安全锁降级为 ${job.sandbox}` : "";
     const latest = findJob(job.jobId, sid);
-    return textResult(appendDragonSpeakNote(formatJobReplyForModel(latest || job, extraNote), sid), launchFailed);
+    const resolved = latest || job;
+    const extraNotes = [];
+    if (downgraded) extraNotes.push(`注意：该任务的沙箱上限已按侧边栏安全锁降级为 ${resolved.sandbox}`);
+    if (resolved.serviceTier !== requestedServiceTier) {
+      extraNotes.push(
+        `注意：请求的加速档位 ${formatServiceTierLabel(requestedServiceTier)} 当前模型或账号不可用，已回退为 ${formatServiceTierLabel(resolved.serviceTier)}`
+      );
+    }
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(resolved, extraNotes.join("；")), sid), launchFailed);
   }
 );
 
@@ -811,8 +837,11 @@ server.registerTool(
           : list
               .slice(0, 15)
               .map(
-                (j) =>
-                  `- ${j.jobId} [${j.status}] ${j.agentName} · ${j.title} (${j.model}/${j.reasoningEffort}, whip=${j.whipCount})`
+                (j) => {
+                  const tierSuffix =
+                    j.serviceTier && j.serviceTier !== "default" ? `/${formatServiceTierLabel(j.serviceTier)}` : "";
+                  return `- ${j.jobId} [${j.status}] ${j.agentName} · ${j.title} (${j.model}/${j.reasoningEffort}${tierSuffix}, whip=${j.whipCount})`;
+                }
               )
               .join("\n");
       return textResult(appendDragonSpeakNote(listText, sid));
@@ -843,7 +872,7 @@ server.registerTool(
       job_id: z.string().trim().min(1).describe("The job_id to inspect."),
       session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup."),
       types: z.array(z.string().trim().min(1)).optional()
-        .describe("Include only these types, e.g. cmd, patch, tool, search, think, error, agent, delta, dispatch, whip, done, abort."),
+        .describe("Include only these types, e.g. cmd, patch, tool, search, think, error, agent, delta, dispatch, whip, tier, done, abort."),
       offset: z.number().int().min(0).optional().describe("Number of matching events to skip (default 0)."),
       limit: z.number().int().min(1).max(100).optional().describe("Maximum events to return (default 30)."),
     },
@@ -1158,6 +1187,7 @@ server.registerTool(
     inputSchema: {
       model: z.string().min(1).optional(),
       reasoning_effort: EFFORT_SCHEMA.optional(),
+      service_tier: SERVICE_TIER_SCHEMA.optional(),
       sandbox: SANDBOX_ENUM.optional(),
       dragon_speak_level: DRAGON_SPEAK_ENUM.optional(),
       render_markdown: z.boolean().optional(),
@@ -1174,6 +1204,7 @@ server.registerTool(
       store.updateSettingsLocked((next) => {
         if (args.model) next.model = args.model.trim();
         if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
+        if (args.service_tier) next.serviceTier = normalizeServiceTier(args.service_tier);
         if (args.sandbox) next.sandbox = args.sandbox;
         if (args.dragon_speak_level !== undefined) next.dragonSpeakLevel = args.dragon_speak_level;
         if (args.render_markdown !== undefined) next.renderMarkdown = args.render_markdown;

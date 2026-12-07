@@ -637,6 +637,8 @@
       color: var(--ink-2);
       font-family: var(--mono);
     }
+    .badge.tier-fast { background: var(--accent-soft); color: var(--accent); }
+    .badge.tier-ultrafast { background: var(--review-soft); color: var(--review); font-weight: 600; }
     .badge.meta.badge-wt, .badge.meta.badge-ws {
       max-width: 100%;
       overflow: hidden;
@@ -1009,7 +1011,7 @@
     <div class="main-view" id="jobs-view">
     <section class="surface">
       <button type="button" class="section-head" id="settings-toggle" aria-expanded="true" aria-controls="settings-body">
-        <span class="section-title">模型与思考强度</span>
+        <span class="section-title">模型与执行档位</span>
         <span class="section-meta" id="settings-summary">gpt-6.2-sol · high</span>
       </button>
       <div class="settings-body" id="settings-body">
@@ -1028,6 +1030,14 @@
             <span class="field-hint">model_reasoning_effort</span>
           </div>
           <div class="seg" id="effort-seg"></div>
+        </div>
+
+        <div class="field">
+          <div class="field-label">
+            <span>响应速度</span>
+            <span class="field-hint">service_tier</span>
+          </div>
+          <div class="seg" id="service-tier-seg" role="group" aria-label="响应速度"></div>
         </div>
 
         <div class="field">

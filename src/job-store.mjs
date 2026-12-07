@@ -25,6 +25,7 @@ const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SETTINGS = {
   model: "gpt-6.2-sol",
   reasoningEffort: "high",
+  serviceTier: "default",
   sandbox: "workspace-write",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
@@ -34,14 +35,90 @@ const DEFAULT_SETTINGS = {
   revision: 0,
 };
 
+const FAST_SERVICE_TIER = {
+  id: "priority",
+  name: "Fast",
+  description: "2x speed, increased usage",
+};
+const ULTRAFAST_SERVICE_TIER = {
+  id: "ultrafast",
+  name: "Ultra Fast",
+  description: "The fastest available responses for latency-sensitive work.",
+};
+
 const DEFAULT_MODEL_PRESETS = [
-  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
-  { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
-  { id: "gpt-6.1-sol", displayName: "GPT-6.1-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
-  { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  {
+    id: "gpt-6.2-sol",
+    displayName: "GPT-6.2-Sol",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: [FAST_SERVICE_TIER, ULTRAFAST_SERVICE_TIER],
+    defaultServiceTier: null,
+  },
+  {
+    id: "gpt-6.2-astra",
+    displayName: "GPT-6.2-Astra",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: [FAST_SERVICE_TIER],
+    defaultServiceTier: null,
+  },
+  {
+    id: "gpt-6.1-sol",
+    displayName: "GPT-6.1-Sol",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: [FAST_SERVICE_TIER],
+    defaultServiceTier: null,
+  },
+  {
+    id: "gpt-5.6-sol",
+    displayName: "GPT-5.6-Sol",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: [{ ...FAST_SERVICE_TIER, description: "1.5x speed, increased usage" }],
+    defaultServiceTier: null,
+  },
 ];
 
+function normalizeServiceTier(value) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  if (trimmed === "default" || trimmed === "standard" || trimmed === "normal" || trimmed === "off") {
+    return "default";
+  }
+  if (trimmed === "fast" || trimmed === "priority") {
+    return "priority";
+  }
+  if (
+    trimmed === "ultrafast" ||
+    trimmed === "ultra_fast" ||
+    trimmed === "ultra-fast" ||
+    trimmed === "ultra fast"
+  ) {
+    return "ultrafast";
+  }
+  return /^[a-z0-9_-]{1,32}$/.test(trimmed) ? trimmed : undefined;
+}
+
+function formatServiceTierLabel(tier) {
+  const normalized = normalizeServiceTier(tier) || "default";
+  if (normalized === "default") return "标准";
+  if (normalized === "priority") return "Fast";
+  if (normalized === "ultrafast") return "Ultra Fast";
+  return normalized;
+}
+
+function formatServiceTierText(tier) {
+  const normalized = normalizeServiceTier(tier) || "default";
+  if (normalized === "priority") return "fast (priority)";
+  return normalized;
+}
+
 const EFFORT_SCHEMA = z.string().trim().regex(/^[a-z0-9_-]{1,32}$/);
+const SERVICE_TIER_SCHEMA = z
+  .string()
+  .refine(
+    (value) => Boolean(normalizeServiceTier(value)),
+    "Invalid service_tier (use 'default', 'fast'/'priority', 'ultrafast', or a valid tier id)"
+  );
 const REQUIRED_SESSION_ID = z.string().refine((value) => Boolean(value.trim()), "session_id is required");
 const SESSION_ID_SCHEMA = REQUIRED_SESSION_ID.optional();
 const AGENT_NAME = z.string().trim().min(1).max(64).regex(/^[^\u0000-\u001f\u007f]+$/);
@@ -112,6 +189,7 @@ function sanitizeSettings(raw) {
   return {
     model,
     reasoningEffort: effortRes.success ? effortRes.data : DEFAULT_SETTINGS.reasoningEffort,
+    serviceTier: normalizeServiceTier(obj.serviceTier) || DEFAULT_SETTINGS.serviceTier,
     sandbox: sandboxRes.success ? sandboxRes.data : DEFAULT_SETTINGS.sandbox,
     approvalPolicy: "never", // Only non-interactive mode supported until approval UI exists
     maxWaitSeconds: maxWait,
@@ -230,6 +308,7 @@ function sanitizeJob(raw) {
     whipCount: typeof raw.whipCount === "number" && raw.whipCount >= 0 ? raw.whipCount : 0,
     model: typeof raw.model === "string" ? raw.model : DEFAULT_SETTINGS.model,
     reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort : DEFAULT_SETTINGS.reasoningEffort,
+    serviceTier: normalizeServiceTier(raw.serviceTier) || DEFAULT_SETTINGS.serviceTier,
     sandbox: Object.hasOwn(SANDBOX_RANK, raw.sandbox) ? raw.sandbox : "workspace-write",
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : new Date().toISOString(),
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
@@ -400,6 +479,7 @@ function summarizeJob(j, includeProgress = true) {
     whipCount: j.whipCount,
     model: j.model,
     reasoningEffort: j.reasoningEffort,
+    serviceTier: j.serviceTier,
     sandbox: j.sandbox,
     startedAt: j.startedAt,
     updatedAt: j.updatedAt,
@@ -509,10 +589,17 @@ function sanitizeAbortSignal(raw) {
   return { ownerInstanceId, ...(sessionId !== undefined ? { sessionId } : {}), reason, requestedAt };
 }
 
+const MODEL_SERVICE_TIER_SCHEMA = z.object({
+  id: z.string().trim().regex(/^[a-z0-9_-]{1,32}$/),
+  name: z.string().trim().min(1),
+  description: z.string().default(""),
+});
 const MODEL_PRESET_SCHEMA = z.object({
   id: z.string().trim().min(1),
   displayName: z.string().trim().min(1),
   efforts: z.array(EFFORT_SCHEMA),
+  serviceTiers: z.array(MODEL_SERVICE_TIER_SCHEMA).optional(),
+  defaultServiceTier: z.string().trim().regex(/^[a-z0-9_-]{1,32}$/).nullable().optional(),
 });
 const MODEL_CATALOG_SCHEMA = z.array(MODEL_PRESET_SCHEMA).min(1);
 const MODEL_SOURCE_KEY_SCHEMA = z.string().trim().min(1);
@@ -582,14 +669,16 @@ function createJobStore({ dataDir, instanceId }) {
       models,
       ...(parsed.success && validTimestamp(raw.updatedAt) ? { updatedAt: raw.updatedAt } : {}),
       ...(parsed.success && sourceKey ? { sourceKey } : {}),
+      legacySpeedTiers: parsed.success && raw?.legacySpeedTiers === true,
     };
   }
 
-  function saveCachedModels(models, sourceKey) {
+  function saveCachedModels(models, sourceKey, { legacySpeedTiers } = {}) {
     const entry = {
       models: MODEL_CATALOG_SCHEMA.parse(models),
       updatedAt: new Date().toISOString(),
       ...(sourceKey !== undefined ? { sourceKey: MODEL_SOURCE_KEY_SCHEMA.parse(sourceKey) } : {}),
+      ...(legacySpeedTiers !== undefined ? { legacySpeedTiers: Boolean(legacySpeedTiers) } : {}),
     };
     saveJson(MODELS_FILE, entry, instanceId);
     return entry;
@@ -972,8 +1061,9 @@ export {
   MAX_STORED_TURN_RESPONSE_CHARS, MAX_LATEST_RESPONSE_CHARS, MAX_SNAPSHOT_RESPONSES_BYTES, MAX_STORED_RESPONSE_CHARS,
   MAX_MODEL_RESPONSE_CHARS, MAX_DIFF_CHARS, DIFF_TRUNCATION_MARKER, HISTORY_RESPONSE_TRUNCATION,
   LATEST_RESPONSE_TRUNCATION, SNAPSHOT_RESPONSE_TRUNCATION, MAX_LINE_BYTES, DEFAULT_SETTINGS, DEFAULT_MODEL_PRESETS,
-  EFFORT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME, SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK,
+  EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME, SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK,
   LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
+  normalizeServiceTier, formatServiceTierLabel, formatServiceTierText,
   defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, archiveResponseText,
   sanitizeSettings, sanitizeJob, isPidAlive, ownerPid, saveJson, loadJson, loadJsonStrict, withFileLock, addJobEvent,
   buildTurnResponse, finishJobRecord, snapshotResponses, summarizeJob, signalName, createJobStore,
