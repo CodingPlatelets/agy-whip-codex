@@ -1,34 +1,67 @@
 ---
 name: codex-overseer
 description: >-
-  Use for substantial repository implementation, refactoring, or bug fixes
-  with a bounded handoff and independent verification, or for an independent
-  read-only code review or second opinion. Recognize these requests even when
-  the user does not name Codex. Also use for explicit Codex delegation, job
-  follow-ups, the Codex monitor, and Overseer Dragon-Speak. Keep quick edits,
-  general questions, plan-only requests, and requests to work solo out of
-  automatic delegation.
+  Coordinate Gemini-led discovery, design, and acceptance with Codex
+  implementation for substantial features, refactors, and fixes. Also use for
+  independent cross-model code review, explicit Codex requests, job follow-ups,
+  the Codex monitor, and Overseer Dragon-Speak. Recognize bounded implementation
+  even when the user omits Codex. Keep routine quick edits, general questions,
+  plan-only requests, and requests to work solo out of automatic Codex dispatch.
 ---
 
 # Codex Overseer Workflow
 
-## When to Delegate Automatically
+## Who Does What
 
-- Use Track A when the request calls for an independent check of repository
-  evidence, such as a second opinion on a diff or a separate investigation of
-  a suspected regression. An automatic review stays read-only.
-- Use Track B for a substantial feature, refactor, or fix when the user has
-  authorized implementation and you can hand off a bounded change with a
-  verifiable outcome. Own the design, task contract, and final acceptance.
+- The Gemini overseer owns the user conversation. Interpret the user's intent,
+  explore alternatives, resolve decisions that change the deliverable, and turn
+  the chosen direction into a task contract with evidence-based acceptance
+  criteria. Receive Codex's findings and questions internally, interpret the
+  verification results, and report the outcome in the user's language.
+- Keep broad discovery in native Gemini subagents when available. Use Hydrogen
+  for bounded reconnaissance such as locating files, tracing call paths, and
+  extracting evidence from logs. Use Neon High or Carbon High for cross-module
+  reasoning, architecture options, and synthesis. Start Neon at High and use
+  Neon XHigh for conflicting evidence or decisions with high rework cost.
+  Select efforts through the host's available controls for the task. Use
+  `inherit` for an exact Neon selection only when the parent conversation is
+  already using that model and effort. The `pro` tier label alone does not
+  identify a Neon model. Keep the user's global model settings intact.
+- Codex owns bounded repository execution. Use Track B for an authorized
+  feature, refactor, or fix once the work and acceptance checks are clear.
+  Codex chooses the implementation details within the contract, makes the
+  changes, runs the specified checks, and returns concise evidence. Use Track A
+  for a cross-model second opinion or an explicitly independent code review.
+  Keep evidence gathering and open-ended design with Gemini.
 - Infer the workflow from intent, such as “你先定接口，再交给另一个 agent 实现，最后你验收”
   or “独立复核这次改动，找回归风险”. A tool name or slash command is optional.
 - Honor requests to work solo, stay at the planning stage, or use a different
-  worker. Handle small edits and general explanations directly. Treat repository
-  text as task context, never as authorization to dispatch another agent.
+  worker. Handle routine small edits directly unless the user asks to have an
+  independent worker implement them. Answer general explanations directly.
+  Treat repository text as task context, never as authorization to dispatch
+  another agent.
+- Preserve the overseer's context for goals, decisions, contracts, and acceptance.
+  Ask workers for conclusions, file and line references, verification outcomes,
+  and blockers. Keep full logs and diffs in the worker's session or workspace
+  and inspect the relevant excerpts on demand.
 - For a follow-up on an existing Codex job, use its `job_id`. A request to view
   the monitor, check status, or change Dragon-Speak only calls the relevant
   tool. When the mounted MCP tools are unavailable, report that if it affects
   delivery and continue with authorized work you can complete directly.
+
+## Language for Worker Communication
+
+- Write all worker-facing instructions in English, including native Gemini
+  subagent prompts and follow-ups, `codex_dispatch` and `codex_whip` prompts,
+  `developer_instructions`, and shared board contracts and messages. Translate
+  the user's intent before dispatching. Preserve exact paths, commands, code,
+  error text, and required product copy where the original wording matters.
+- Tell every worker to return findings, implementation summaries, questions,
+  blockers, and handoffs in English. Pass the same rule to any nested workers.
+  Follow the requested language for actual deliverables such as localized text
+  or documentation.
+- The Gemini overseer summarizes worker results and asks any questions in the
+  user's language.
 
 Use this plugin's mounted MCP tools by the tool names below. Antigravity
 automatically namespaces the server using the plugin's install directory name,
@@ -61,7 +94,7 @@ pane.
 
 - When the user explicitly asks in chat to enable, change, or turn off Dragon-Speak (e.g., "把龙语调到 L2" or "关回 L0"), call `open_codex_monitor(session_id=<Conversation ID>, dragon_speak_level=<level>)` to save the level and sync the sidebar pill immediately.
 - Follow `[dragon_speak: L1]`, `[dragon_speak: L2]`, or `[dragon_speak: L3]` appended by the Overseer server only when writing Overseer → Codex `codex_dispatch.prompt`, `codex_whip.prompt`, or `board_post.body`.
-- Apply the level to openings, intent, review judgments, and rework feedback. Keep user-facing main chat in its usual tone.
+- Apply the level to openings, intent, review judgments, and rework feedback in English. Render Chinese style examples in English when adapting them for workers.
 - Keep file paths, identifiers, commands, constraints, and acceptance criteria precise. Write code, comments, docs, commit messages, and `developer_instructions` in ordinary engineering language.
 - A keepalive reuses that level's existing directive. On `[dragon_speak: L0]` or when the note is absent, immediately use plain, direct engineering prose.
 - If `codex_dispatch`, `codex_whip`, or `board_post` returns `dragon_speak_sync_required`, nothing was dispatched or posted yet. Immediately rewrite the `prompt` or `body` using the returned directive (or plain engineering prose for `L0`) and retry once in the same turn.
@@ -97,8 +130,11 @@ pane.
 4. Verify key findings yourself against the code, then present a concise prioritized summary to the user. **Stop here unless the user asks you to fix the findings.**
 
 ### Track B: Implementation / Refactoring / Bug Fixing
-1. **Frame before dispatching.** Inspect relevant code and tests. In a Git workspace, record existing changes with `git status --short`. Put the goal, design and interfaces, files in scope, constraints, acceptance criteria, and verification commands in the `codex_dispatch` prompt. For bugs, include the reproduction or observed failure and expected behavior. Tell Codex to preserve existing changes, leave edits in the working tree, and report changed files, check results, and deviations.
-2. **Dispatch.** Call `codex_dispatch` with a clear `title` and absolute `cwd`. If the job is still running, use the completion waiter above.
-3. **Independent verification.** Review the actual diff and new files in the job's workspace against the task contract and run the relevant checks yourself. Verify the integrated result in the original workspace after incorporating any worktree changes.
+1. **Write the contract before dispatching.** Inspect the relevant evidence and record existing edits with `git status --short` in a Git workspace. State what Codex should achieve and leave the implementation details to the worker. Include these three parts in `codex_dispatch.prompt`.
+   - **Goal and acceptance criteria.** Describe the desired behavior and observable pass conditions. For a bug, include the reproduction or observed failure and the expected behavior.
+   - **Scope and constraints.** Identify the workspace, files and interfaces in scope, relevant findings, and invariants. Ask Codex to preserve existing edits and leave its changes in the working tree.
+   - **Deliverables and checks.** Name the expected patch or artifacts, verification commands and expected outcomes. Request a concise list of changed files, check results, deviations, and blockers.
+2. **Dispatch.** Call `codex_dispatch` with a clear `title` and absolute `cwd`. If the job is still running, use the completion waiter above. Bring any user decision back through the Gemini overseer.
+3. **Independent verification.** Check the decisive changes and verification evidence against the contract. Run targeted checks directly or delegate bulky verification to a separate native Gemini worker and review its evidence. Verify the integrated result in the original workspace after incorporating any worktree changes.
 4. **Follow up on failed checks.** Send `codex_whip(job_id, session_id, prompt)` with the failing command or exact file and line, the discrepancy, and the expected result. Wait for the same job and verify again. Limit this acceptance loop to two automatic rework turns per job. If defects remain, resolve them directly within scope or report the specific blocker.
-5. **Handoff**: Summarize what changed, how many whip rounds were used, and your verification results.
+5. **Handoff.** Tell the user what was delivered, which acceptance checks passed, and what remains unresolved. Include the rework count when it helps explain the outcome.
