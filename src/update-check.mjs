@@ -68,7 +68,7 @@ function validRepoSlug(slug) {
   return typeof slug === "string" && REPO_SLUG.exec(slug)?.[0] === slug && !/\/(?:\.|\.\.)$/.test(slug);
 }
 
-export function parseGithubRepoSlug(repositoryField, fallback = "kingrichsound/agy-whip-codex") {
+export function parseGithubRepoSlug(repositoryField, fallback = "CodingPlatelets/agy-whip-codex") {
   const value = typeof repositoryField === "string" ? repositoryField : repositoryField?.url;
   if (typeof value !== "string") return fallback;
   const source = value.trim();

@@ -64,13 +64,13 @@
 
 ### 方式一：直接下载 Release 开箱即用包（推荐，免 `npm` 构建）
 
-前往 [GitHub Releases](https://github.com/kingrichsound/agy-whip-codex/releases/latest) 下载对应压缩包（已预编译 `dist/monitor.html` 并附带纯 JS 运行时依赖，Windows / macOS / Linux 全平台通用），直接解压到 `~/.gemini/config/plugins/` 下即可（解压后应为 `~/.gemini/config/plugins/agy-whip-codex/plugin.json`）：
+打开 [最新 Release](https://github.com/CodingPlatelets/agy-whip-codex/releases/latest)，在 **Assets** 里下载 `agy-whip-codex-v*.zip` 或 `agy-whip-codex-v*.tar.gz`。安装包已附带预编译的侧边栏和运行时依赖。解压后确认 `~/.gemini/config/plugins/agy-whip-codex/plugin.json` 存在。
 
 - **Windows**：下载 `agy-whip-codex-v*.zip`，解压到 `%USERPROFILE%\.gemini\config\plugins\`；
-- **macOS / Linux**：下载 `agy-whip-codex-v*.tar.gz`，执行：
+- **macOS / Linux** 在下载目录执行以下命令，把压缩包名换成实际下载的文件名。
   ```bash
   mkdir -p "$HOME/.gemini/config/plugins"
-  tar -xzf agy-whip-codex-v*.tar.gz -C "$HOME/.gemini/config/plugins"
+  tar -xzf agy-whip-codex-vX.Y.Z.tar.gz -C "$HOME/.gemini/config/plugins"
   ```
 
 ### 方式二：Git 源码克隆（3 步手动构建）
@@ -81,7 +81,7 @@
 
 ```powershell
 $pluginDir = Join-Path $HOME '.gemini\config\plugins\agy-whip-codex'
-git clone https://github.com/kingrichsound/agy-whip-codex.git "$pluginDir"
+git clone https://github.com/CodingPlatelets/agy-whip-codex.git "$pluginDir"
 Set-Location -LiteralPath $pluginDir
 npm.cmd ci --no-audit --no-fund
 npm.cmd run build:ui
@@ -91,7 +91,7 @@ npm.cmd run build:ui
 
 ```bash
 plugin_dir="$HOME/.gemini/config/plugins/agy-whip-codex"
-git clone https://github.com/kingrichsound/agy-whip-codex.git "$plugin_dir"
+git clone https://github.com/CodingPlatelets/agy-whip-codex.git "$plugin_dir"
 cd "$plugin_dir"
 npm ci --no-audit --no-fund
 npm run build:ui
@@ -101,7 +101,7 @@ npm run build:ui
 
 懒得手动下载解压或敲命令？直接在 Antigravity 对话框里贴上仓库地址让它代劳即可：
 
-> 「帮我安装一下这个 Antigravity 插件：https://github.com/kingrichsound/agy-whip-codex （优先下载最新 Release 开箱即用包解压到 `~/.gemini/config/plugins/agy-whip-codex`，如果拉不到 Release 就 git clone 后 `npm ci && npm run build:ui`）」
+> 帮我安装 `CodingPlatelets/agy-whip-codex`。优先下载这个仓库最新 Release 里的安装包，解压到 `~/.gemini/config/plugins/`，让 `plugin.json` 位于 `agy-whip-codex/` 目录内。如果安装包不可用，再从这个仓库克隆源码，运行 `npm ci && npm run build:ui`。
 
 安装完成后无需重启，Antigravity 会自动发现该插件：
 
