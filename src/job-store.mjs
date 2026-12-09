@@ -121,7 +121,8 @@ const SERVICE_TIER_SCHEMA = z
   );
 const REQUIRED_SESSION_ID = z.string().refine((value) => Boolean(value.trim()), "session_id is required");
 const SESSION_ID_SCHEMA = REQUIRED_SESSION_ID.optional();
-const AGENT_NAME = z.string().trim().min(1).max(64).regex(/^[^\u0000-\u001f\u007f]+$/);
+// agy validates MCP schema patterns with Go's regexp parser.
+const AGENT_NAME = z.string().trim().min(1).max(64).regex(/^[^\x00-\x1f\x7f]+$/);
 const SANDBOX_ENUM = z.enum(["read-only", "workspace-write", "danger-full-access"]);
 const VALID_STATUSES = new Set(["running", "completed", "failed", "aborted"]);
 const SANDBOX_RANK = {

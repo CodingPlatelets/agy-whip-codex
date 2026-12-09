@@ -566,7 +566,7 @@ server.registerTool(
   {
     title: "派活给 Codex",
     description:
-      "Dispatch a new task to the official native Codex runtime (`codex app-server`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor.",
+      "Delegate a scoped implementation or an independent read-only code review or investigation to Codex. Follow the codex-overseer skill when available, prepare a task contract, and verify the result independently. Pass the current Antigravity Conversation ID as session_id to scope the job to this conversation.",
     inputSchema: {
       prompt: z.string().min(1).describe("Detailed, structured task specification for Codex."),
       session_id: SESSION_ID_SCHEMA
